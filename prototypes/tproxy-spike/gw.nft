@@ -1,0 +1,9 @@
+table inet spike {
+  chain pre {
+    type filter hook prerouting priority mangle; policy accept;
+    # packets for an existing transparent socket (client side and backend replies)
+    meta l4proto tcp socket transparent 1 meta mark set 1 accept
+    iifname "ext" ip  daddr 10.8.0.2 tcp dport 80 tproxy ip  to :3128 meta mark set 1 accept
+    iifname "ext" ip6 daddr fd08::2  tcp dport 80 tproxy ip6 to :3128 meta mark set 1 accept
+  }
+}
