@@ -1,7 +1,7 @@
 # 0004: Host rules through a transparent proxy
 
 - Issue: https://github.com/ChrisPortman/Drawbridge/issues/7 (#7)
-- Status: Accepted
+- Status: Partly superseded by 0005 (interception only)
 - Date: 2026-10-18
 
 ## Context
