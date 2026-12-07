@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::firewall::{DEFAULT_PRIORITY, DEFAULT_TABLE, RoutingConfig};
+
 mod client;
 mod gateway;
 
@@ -126,6 +128,8 @@ pub struct RunArgs {
     pub portal: PortalArgs,
     #[command(flatten)]
     pub nft: NftArgs,
+    #[command(flatten)]
+    pub tproxy: TproxyArgs,
 }
 
 #[derive(Debug, Args)]
@@ -134,6 +138,77 @@ pub struct CheckArgs {
     pub policy: PolicyArgs,
     #[command(flatten)]
     pub nft: NftArgs,
+    #[command(flatten)]
+    pub tproxy: TproxyArgs,
+}
+
+/// Where host-rule traffic is marked and routed to the transparent proxy (with `--proxy-port`).
+/// Change these only if they clash with other users of packet marks or routing tables.
+#[derive(Debug, Args)]
+pub struct TproxyArgs {
+    /// The packet mark bit that sends host-rule traffic to the proxy, as a number (`0x2000` or
+    /// `8192`). One bit only: Drawbridge ORs it in and matches it with itself as the mask, so
+    /// other users of the packet mark keep theirs.
+    #[arg(
+        long,
+        env = "DRAWBRIDGE_TPROXY_MARK",
+        default_value = "0x2000",
+        value_parser = parse_mark
+    )]
+    pub tproxy_mark: u32,
+    /// The routing table holding the proxy's local route.
+    #[arg(
+        long,
+        env = "DRAWBRIDGE_TPROXY_TABLE",
+        default_value_t = DEFAULT_TABLE,
+        value_parser = parse_table
+    )]
+    pub tproxy_table: u32,
+    /// The priority of the routing rule sending marked packets to that table. It must come
+    /// before the `main` table's rule (32766).
+    #[arg(
+        long,
+        env = "DRAWBRIDGE_TPROXY_RULE_PRIORITY",
+        default_value_t = DEFAULT_PRIORITY,
+        value_parser = clap::value_parser!(u32).range(1..=32765)
+    )]
+    pub tproxy_rule_priority: u32,
+}
+
+impl TproxyArgs {
+    pub(crate) fn routing(&self) -> RoutingConfig {
+        RoutingConfig {
+            table: self.tproxy_table,
+            priority: self.tproxy_rule_priority,
+        }
+    }
+}
+
+/// A single set bit, in decimal or `0x` hex.
+fn parse_mark(s: &str) -> Result<u32, String> {
+    let n = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => s.parse(),
+    }
+    .map_err(|_| format!("invalid mark {s:?}: use a number such as 0x2000"))?;
+    if n.is_power_of_two() {
+        Ok(n)
+    } else {
+        Err(format!(
+            "mark {s:?} must have exactly one bit set, e.g. 0x2000"
+        ))
+    }
+}
+
+/// A routing table other than 0 (unspecified) and the kernel's own 253-255.
+fn parse_table(s: &str) -> Result<u32, String> {
+    let n: u32 = s.parse().map_err(|_| format!("invalid table {s:?}"))?;
+    match n {
+        0 | 253..=255 => Err(format!(
+            "table {n} is reserved (0, 253 default, 254 main, 255 local); pick another"
+        )),
+        n => Ok(n),
+    }
 }
 
 #[derive(Debug, Args)]
@@ -182,8 +257,8 @@ pub struct PolicyArgs {
     /// 10.8.0.1:443). Setting this enables the portal; every client may connect to it.
     #[arg(long, env = "DRAWBRIDGE_PORTAL_LISTEN", value_delimiter = ',')]
     pub portal_listen: Vec<SocketAddr>,
-    /// TCP port of the transparent proxy that host rules (`http`, `https`) redirect to. Required
-    /// when the policy has host rules.
+    /// TCP port of the transparent proxy that host rules (`http`, `https`) divert to (TPROXY).
+    /// Required when the policy has host rules.
     #[arg(long, env = "DRAWBRIDGE_PROXY_PORT", value_parser = clap::value_parser!(u16).range(1..))]
     pub proxy_port: Option<u16>,
     /// Accept traffic the policy doesn't allow instead of dropping it, logging it as
@@ -282,9 +357,52 @@ mod tests {
     fn proxy_port_must_be_a_nonzero_port() {
         let base = "server check --policy p.yaml --external-iface wg0 --proxy-port";
         assert!(parse(&format!("{base} 3128")).is_ok());
-        // Port 0 would bind a random port that the redirects don't point at.
+        // Port 0 would bind a random port that the TPROXY rules don't point at.
         assert!(parse(&format!("{base} 0")).is_err());
         assert!(parse(&format!("{base} 65536")).is_err());
+    }
+
+    #[test]
+    fn tproxy_mark_is_one_bit() {
+        let base = "server check --policy p.yaml --external-iface wg0 --tproxy-mark";
+        let mark = |v: &str| match parse(&format!("{base} {v}")).map(|c| c.command) {
+            Ok(Command::Server {
+                command: ServerCommand::Check(c),
+            }) => Ok(c.tproxy.tproxy_mark),
+            Ok(_) => panic!("not check"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(mark("0x2000").unwrap(), 0x2000);
+        assert_eq!(mark("8192").unwrap(), 0x2000);
+        assert_eq!(mark("0x80000000").unwrap(), 0x8000_0000);
+        for bad in ["0", "0x3000", "x", "0x100000000"] {
+            assert!(mark(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn tproxy_defaults_and_limits() {
+        let base = "server check --policy p.yaml --external-iface wg0";
+        let Command::Server {
+            command: ServerCommand::Check(c),
+        } = parse(base).unwrap().command
+        else {
+            panic!("not check");
+        };
+        assert_eq!(c.tproxy.tproxy_mark, 0x2000);
+        assert_eq!(c.tproxy.routing(), RoutingConfig::default());
+        for bad in ["0", "253", "254", "255"] {
+            assert!(
+                parse(&format!("{base} --tproxy-table {bad}")).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(parse(&format!("{base} --tproxy-table 256")).is_ok());
+        for bad in ["0", "32766"] {
+            let args = format!("{base} --tproxy-rule-priority {bad}");
+            assert!(parse(&args).is_err(), "{bad}");
+        }
+        assert!(parse(&format!("{base} --tproxy-rule-priority 32765")).is_ok());
     }
 
     #[test]

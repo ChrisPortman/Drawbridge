@@ -10,26 +10,23 @@ use std::net::{IpAddr, SocketAddr};
 
 use ipnetwork::IpNetwork;
 use nftables::expr::{
-    CT, Expression, Fib, FibFlag, FibResult, Meta, MetaKey, NamedExpression, Payload, PayloadField,
-    Prefix, Range,
+    BinaryOperation, CT, Expression, Meta, MetaKey, NamedExpression, Payload, PayloadField, Prefix,
+    Range, Socket, SocketAttr,
 };
 use nftables::schema::{
     Chain, FlushObject, NfCmd, NfListObject, NfObject, Nftables, Rule, Set, SetFlag, SetType,
     SetTypeValue, Table,
 };
-use nftables::stmt::{self, AnonymousCounter, JumpTarget, Match, NAT, Operator, Statement};
+use nftables::stmt::{self, AnonymousCounter, JumpTarget, Match, Operator, Statement, TProxy};
 use nftables::types::{NfChainPolicy, NfChainType, NfFamily, NfHook};
 
 use super::ruleset::{
     BASE_CHAIN_PRIORITY, BASE_CHAINS, DROP_LOG_CHAIN, DROP_LOG_PORTS_CHAIN, FILTER_CHAIN, Family,
-    KeyField, LOG_BURST, LOG_RATE, LOG_SET_SIZE, LOG_SETS, LOG_WINDOW, LogSet, Mode, NAT_CHAIN,
-    PORT_PROTOS, PROXY_REDIRECT_CHAIN, RedirectSpec, RuleProto, RuleSpec, Ruleset,
-    SESSION_FLOWS_CHAIN, SESSIONS_CHAIN, SessionRules, TABLE, session_chain,
+    KeyField, LOG_BURST, LOG_RATE, LOG_SET_SIZE, LOG_SETS, LOG_WINDOW, LogSet, Mode, PORT_PROTOS,
+    PREROUTING_CHAIN, PREROUTING_PRIORITY, PROXY_TPROXY_CHAIN, RuleProto, RuleSpec, Ruleset,
+    SESSION_FLOWS_CHAIN, SESSIONS_CHAIN, SessionRules, TABLE, TproxySpec, session_chain,
 };
 use crate::policy::PortSpec;
-
-/// The `dstnat` priority of the nat chain, as a number: nft 0.9.3's JSON takes no names.
-const NAT_CHAIN_PRIORITY: i32 = -100;
 
 /// IANA protocol numbers, as `meta l4proto` compares them.
 const IPPROTO_ICMP: u32 = 1;
@@ -37,11 +34,15 @@ const IPPROTO_TCP: u32 = 6;
 const IPPROTO_UDP: u32 = 17;
 const IPPROTO_ICMPV6: u32 = 58;
 
+/// TCP header flag bits, as `tcp flags` compares them.
+const TCP_SYN: u32 = 0x02;
+const TCP_ACK: u32 = 0x10;
+
 /// The batch atomically replacing the gateway table with one implementing `ruleset`. Adding then
 /// deleting the table first clears any copy left behind by a previous run.
 pub(crate) fn apply(ruleset: &Ruleset) -> Nftables<'static> {
     let mut cmds = apply_cmds(ruleset);
-    cmds.extend(nat(ruleset));
+    cmds.extend(prerouting(ruleset));
     cmds.extend(drop_log(ruleset.mode));
     document(cmds)
 }
@@ -51,14 +52,14 @@ pub(crate) fn apply(ruleset: &Ruleset) -> Nftables<'static> {
 /// drop log is to blame.
 pub(crate) fn apply_without_drop_log(ruleset: &Ruleset) -> Nftables<'static> {
     let mut cmds = apply_cmds(ruleset);
-    cmds.extend(nat(ruleset));
+    cmds.extend(prerouting(ruleset));
     document(cmds)
 }
 
-/// [`apply`] without the transparent proxy's rules: the nat `prerouting` and `proxy_redirect`
-/// chains and the proxy accept in `client_filter`. If the kernel rejects [`apply`] but `nft -c`
-/// accepts this, the nat or fib modules are missing.
-pub(crate) fn apply_without_nat(ruleset: &Ruleset) -> Nftables<'static> {
+/// [`apply`] without the transparent proxy's rules: the `prerouting` and `proxy_tproxy` chains
+/// and the proxy accept in `client_filter`. If the kernel rejects [`apply`] but `nft -c` accepts
+/// this, the TPROXY or socket modules are missing.
+pub(crate) fn apply_without_proxy(ruleset: &Ruleset) -> Nftables<'static> {
     let without_proxy = Ruleset {
         proxy_port: None,
         ..ruleset.clone()
@@ -69,8 +70,8 @@ pub(crate) fn apply_without_nat(ruleset: &Ruleset) -> Nftables<'static> {
 }
 
 /// The batch installing `added` sessions, rewriting `sessions`, `session_flows` and
-/// `proxy_redirect` for the `live` ones (which include `added`) on top of `base`'s client
-/// redirects, and deleting the chains of the `removed` session ids. New chains come first, so the
+/// `proxy_tproxy` for the `live` ones (which include `added`) on top of `base`'s client
+/// diversions, and deleting the chains of the `removed` session ids. New chains come first, so the
 /// dispatch rules can jump to them, and removed ones last, once nothing refers to them. The table
 /// must already exist (see [`apply`]); `base.sessions` is ignored.
 pub(crate) fn update_sessions(
@@ -86,14 +87,12 @@ pub(crate) fn update_sessions(
     for name in [SESSIONS_CHAIN, SESSION_FLOWS_CHAIN] {
         cmds.push(NfCmd::Flush(FlushObject::Chain(chain(name))));
     }
-    // Without a proxy port, apply installed no nat chains.
+    // Without a proxy port, apply installed no prerouting chains.
     if base.proxy_port.is_some() {
-        cmds.push(NfCmd::Flush(FlushObject::Chain(chain(
-            PROXY_REDIRECT_CHAIN,
-        ))));
+        cmds.push(NfCmd::Flush(FlushObject::Chain(chain(PROXY_TPROXY_CHAIN))));
     }
     live_session_cmds(&mut cmds, live);
-    redirect_cmds(&mut cmds, base, live);
+    tproxy_cmds(&mut cmds, base, live);
     for &id in removed {
         cmds.push(NfCmd::Delete(NfListObject::Chain(chain(&session_chain(
             id,
@@ -151,6 +150,13 @@ fn apply_cmds(ruleset: &Ruleset) -> Vec<NfCmd<'static>> {
             policy: Some(NfChainPolicy::Accept),
             ..chain(name)
         }));
+        if name == "forward" && ruleset.proxy_port.is_some() {
+            // Only locally delivered traffic may carry the mark into the proxy accept.
+            cmds.push(add_rule(
+                name,
+                vec![iface(), clear_packet_mark(ruleset.tproxy_mark)],
+            ));
+        }
         cmds.push(add_rule(name, vec![iface(), jump(FILTER_CHAIN)]));
         // Whatever comes back from client_filter is logged, then meets the default action.
         cmds.push(add_rule(name, vec![iface(), jump(DROP_LOG_CHAIN)]));
@@ -177,8 +183,11 @@ fn apply_cmds(ruleset: &Ruleset) -> Vec<NfCmd<'static>> {
             Statement::Accept(None),
         ],
     ));
-    if let Some(port) = ruleset.proxy_port {
-        cmds.push(add_rule(FILTER_CHAIN, proxy_accept_rule(port)));
+    if ruleset.proxy_port.is_some() {
+        cmds.push(add_rule(
+            FILTER_CHAIN,
+            proxy_accept_rule(ruleset.tproxy_mark),
+        ));
     }
     for &addr in &ruleset.portal {
         cmds.push(add_rule(FILTER_CHAIN, portal_rule(addr)));
@@ -192,88 +201,140 @@ fn apply_cmds(ruleset: &Ruleset) -> Vec<NfCmd<'static>> {
     cmds
 }
 
-/// The nat `prerouting` base chain (at dstnat priority, -100) sending the external interface's
-/// traffic to `proxy_redirect`, and that chain with the client and session redirects. Nothing
-/// without a proxy port, so kernels without nat support still run policies without host rules.
-fn nat(ruleset: &Ruleset) -> Vec<NfCmd<'static>> {
+/// The filter `prerouting` base chain (at mangle priority, -150): the socket rule, then a jump
+/// to `proxy_tproxy` for the external interface's traffic, and that chain with the client and
+/// session diversions. Nothing without a proxy port, so kernels without TPROXY support still run
+/// policies without host rules.
+fn prerouting(ruleset: &Ruleset) -> Vec<NfCmd<'static>> {
     if ruleset.proxy_port.is_none() {
         return Vec::new();
     }
     let mut cmds = vec![
-        add_chain(chain(PROXY_REDIRECT_CHAIN)),
+        add_chain(chain(PROXY_TPROXY_CHAIN)),
         add_chain(Chain {
-            _type: Some(NfChainType::NAT),
+            _type: Some(NfChainType::Filter),
             hook: Some(NfHook::Prerouting),
-            prio: Some(NAT_CHAIN_PRIORITY),
+            prio: Some(PREROUTING_PRIORITY),
             policy: Some(NfChainPolicy::Accept),
-            ..chain(NAT_CHAIN)
+            ..chain(PREROUTING_CHAIN)
         }),
         add_rule(
-            NAT_CHAIN,
+            PREROUTING_CHAIN,
             vec![
                 match_eq(meta(MetaKey::Iifname), string(&ruleset.external_iface)),
-                jump(PROXY_REDIRECT_CHAIN),
+                clear_packet_mark(ruleset.tproxy_mark),
+            ],
+        ),
+        add_rule(PREROUTING_CHAIN, socket_rule(ruleset.tproxy_mark)),
+        add_rule(
+            PREROUTING_CHAIN,
+            vec![
+                match_eq(meta(MetaKey::Iifname), string(&ruleset.external_iface)),
+                jump(PROXY_TPROXY_CHAIN),
             ],
         ),
     ];
-    redirect_cmds(&mut cmds, ruleset, &ruleset.sessions);
+    tproxy_cmds(&mut cmds, ruleset, &ruleset.sessions);
     cmds
 }
 
-/// Fills the (empty) `proxy_redirect` chain: `base`'s client redirects, then the `live`
+/// Fills the (empty) `proxy_tproxy` chain: `base`'s client diversions, then the `live`
 /// sessions'. Nothing without a proxy port.
-fn redirect_cmds(cmds: &mut Vec<NfCmd<'static>>, base: &Ruleset, live: &[SessionRules]) {
+fn tproxy_cmds(cmds: &mut Vec<NfCmd<'static>>, base: &Ruleset, live: &[SessionRules]) {
     let Some(port) = base.proxy_port else { return };
-    let session_redirects = live.iter().flat_map(|s| &s.redirects);
-    for redirect in base.redirects.iter().chain(session_redirects) {
+    let session_tproxies = live.iter().flat_map(|s| &s.tproxies);
+    for spec in base.tproxies.iter().chain(session_tproxies) {
         cmds.push(add_rule(
-            PROXY_REDIRECT_CHAIN,
-            redirect_rule(redirect, port),
+            PROXY_TPROXY_CHAIN,
+            tproxy_rule(spec, port, base.tproxy_mark),
         ));
     }
 }
 
-/// `ip[6] saddr S ip[6] daddr D tcp dport X [ct mark set M] counter redirect to :P`.
-fn redirect_rule(spec: &RedirectSpec, proxy_port: u16) -> Vec<Statement<'static>> {
+/// `ip[6] saddr S ip[6] daddr D tcp dport X [ct mark set M] tproxy ip[6] to :P
+/// meta mark set meta mark | B counter accept`. nft 0.9.3 needs the family and the transport
+/// match (`tcp dport`) ahead of `tproxy`.
+fn tproxy_rule(spec: &TproxySpec, proxy_port: u16, mark: u32) -> Vec<Statement<'static>> {
+    let ip = spec.src.ip();
     let mut rule = vec![
-        match_eq(addr_field(spec.src.ip(), "saddr"), network(spec.src)),
-        match_eq(addr_field(spec.src.ip(), "daddr"), network(spec.dst)),
+        match_eq(addr_field(ip, "saddr"), network(spec.src)),
+        match_eq(addr_field(ip, "daddr"), network(spec.dst)),
         match_eq(payload("tcp", "dport"), ports(spec.ports)),
     ];
     if let Some(mark) = spec.mark {
         rule.push(set_mark(mark));
     }
-    rule.push(counter());
-    rule.push(Statement::Redirect(Some(NAT {
+    rule.push(Statement::TProxy(TProxy {
+        family: Some(if ip.is_ipv4() { "ip" } else { "ip6" }.into()),
+        port: proxy_port,
         addr: None,
-        family: None,
-        port: Some(Expression::Number(proxy_port.into())),
-        flags: None,
-    })));
+    }));
+    rule.push(or_packet_mark(mark));
+    rule.push(counter());
+    rule.push(Statement::Accept(None));
     rule
 }
 
-/// `meta l4proto tcp th dport P ct status dnat fib daddr type local counter accept`: only
-/// connections redirected to the proxy reach it. `fib daddr type local` keeps it from accepting
-/// someone else's DNAT to port P (a container's published port, say) in the forward hook.
-fn proxy_accept_rule(proxy_port: u16) -> Vec<Statement<'static>> {
+/// `tcp flags & (syn | ack) != syn socket transparent 1 meta mark set meta mark | B counter
+/// accept`: marks every packet of the proxy's transparent sockets but a bare SYN (see
+/// [`super::ruleset::SocketRule`]). Only the `transparent` socket key: nft 0.9.3 knows no other
+/// but `mark`.
+fn socket_rule(mark: u32) -> Vec<Statement<'static>> {
     vec![
-        match_eq(meta(MetaKey::L4proto), Expression::Number(IPPROTO_TCP)),
-        match_eq(
-            payload("th", "dport"),
-            Expression::Number(proxy_port.into()),
+        matches(
+            Operator::NEQ,
+            and(
+                payload("tcp", "flags"),
+                Expression::Number(TCP_SYN | TCP_ACK),
+            ),
+            Expression::Number(TCP_SYN),
         ),
-        matches(Operator::IN, ct("status"), string("dnat")),
         match_eq(
-            Expression::Named(NamedExpression::Fib(Fib {
-                result: FibResult::Type,
-                flags: HashSet::from([FibFlag::Daddr]),
+            Expression::Named(NamedExpression::Socket(Socket {
+                key: Cow::Owned(SocketAttr::Transparent),
             })),
-            string("local"),
+            Expression::Number(1),
+        ),
+        or_packet_mark(mark),
+        counter(),
+        Statement::Accept(None),
+    ]
+}
+
+/// `meta mark & B == B counter accept`: only traffic `prerouting` diverted or recognised as the
+/// proxy's reaches it, never a direct connection to the proxy port.
+fn proxy_accept_rule(mark: u32) -> Vec<Statement<'static>> {
+    vec![
+        match_eq(
+            and(meta(MetaKey::Mark), Expression::Number(mark)),
+            Expression::Number(mark),
         ),
         counter(),
         Statement::Accept(None),
     ]
+}
+
+/// `meta mark set meta mark | B`, keeping other users' bits.
+fn or_packet_mark(mark: u32) -> Statement<'static> {
+    Statement::Mangle(stmt::Mangle {
+        key: meta(MetaKey::Mark),
+        value: Expression::BinaryOperation(Box::new(BinaryOperation::OR(vec![
+            meta(MetaKey::Mark),
+            Expression::Number(mark),
+        ]))),
+    })
+}
+
+/// `meta mark set meta mark & ~B`: only Drawbridge's own rules set the bit.
+fn clear_packet_mark(mark: u32) -> Statement<'static> {
+    Statement::Mangle(stmt::Mangle {
+        key: meta(MetaKey::Mark),
+        value: and(meta(MetaKey::Mark), Expression::Number(!mark)),
+    })
+}
+
+fn and(left: Expression<'static>, right: Expression<'static>) -> Expression<'static> {
+    Expression::BinaryOperation(Box::new(BinaryOperation::AND(left, right)))
 }
 
 /// The drop log's sets and the whole contents of its chains, which [`apply`] adds last.
@@ -689,11 +750,11 @@ mod tests {
                 cmd("add", "rule", "session_1"),
                 cmd("flush", "chain", "sessions"),
                 cmd("flush", "chain", "session_flows"),
-                cmd("flush", "chain", "proxy_redirect"),
+                cmd("flush", "chain", "proxy_tproxy"),
                 cmd("add", "rule", "sessions"),
                 cmd("add", "rule", "session_flows"),
-                cmd("add", "rule", "proxy_redirect"),
-                cmd("add", "rule", "proxy_redirect"),
+                cmd("add", "rule", "proxy_tproxy"),
+                cmd("add", "rule", "proxy_tproxy"),
                 cmd("delete", "chain", "session_2"),
             ]
         );
@@ -740,8 +801,8 @@ mod tests {
         serde_json::to_value(rule).unwrap()
     }
 
-    fn redirect(src: &str, dst: &str, lo: u16, hi: u16, mark: Option<u32>) -> RedirectSpec {
-        RedirectSpec {
+    fn tproxy_spec(src: &str, dst: &str, lo: u16, hi: u16, mark: Option<u32>) -> TproxySpec {
+        TproxySpec {
             src: src.parse().unwrap(),
             dst: dst.parse().unwrap(),
             ports: PortSpec { lo, hi },
@@ -751,17 +812,23 @@ mod tests {
 
     const COUNTER: &str = r#"{"counter": {"packets": 0, "bytes": 0}}"#;
 
-    // The redirect, `ct status` and nat chain forms follow nftables 0.9.3's src/parser_json.c:
-    // json_parse_nat_stmt reads `redirect` as an object with optional `family`, `addr`, `port`
-    // and `flags`; json_parse_match_expr maps op "in" to OP_IMPLICIT, the flag test of
-    // `ct status dnat`; json_parse_cmd_add_chain needs an integer `prio` (dstnat is -100);
-    // json_parse_fib_expr reads `result` as a name ("type") and `flags` as an array of names.
+    /// `meta mark set meta mark | 0x2000`.
+    fn or_mark() -> Value {
+        json!({"mangle": {"key": {"meta": {"key": "mark"}},
+            "value": {"|": [{"meta": {"key": "mark"}}, 0x2000]}}})
+    }
+
+    // These forms follow nftables 0.9.3's src/parser_json.c: json_parse_tproxy_stmt reads
+    // `tproxy` as an object with an optional `family` ("ip" or "ip6"), `addr` and `port`, and
+    // evaluate.c wants a transport match (`tcp dport`) before it; json_parse_socket_expr knows
+    // only the `transparent` and `mark` keys; json_parse_binop_expr reads `&` and `|` as
+    // two-element arrays; json_parse_cmd_add_chain needs an integer `prio` (mangle is -150).
     #[test]
-    fn redirect_rule_v4_without_mark() {
-        let spec = redirect("192.168.50.0/24", "10.0.2.0/24", 443, 443, None);
+    fn tproxy_rule_v4_without_mark() {
+        let spec = tproxy_spec("192.168.50.0/24", "10.0.2.0/24", 443, 443, None);
         let counter: Value = serde_json::from_str(COUNTER).unwrap();
         assert_eq!(
-            rule_value(redirect_rule(&spec, 3128)),
+            rule_value(tproxy_rule(&spec, 3128, 0x2000)),
             json!([
                 {"match": {"op": "==", "left": {"payload": {"protocol": "ip", "field": "saddr"}},
                     "right": {"prefix": {"addr": "192.168.50.0", "len": 24}}}},
@@ -769,18 +836,20 @@ mod tests {
                     "right": {"prefix": {"addr": "10.0.2.0", "len": 24}}}},
                 {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}},
                     "right": 443}},
+                {"tproxy": {"family": "ip", "port": 3128}},
+                or_mark(),
                 counter,
-                {"redirect": {"port": 3128}},
+                {"accept": null},
             ])
         );
     }
 
     #[test]
-    fn redirect_rule_v6_with_mark_and_port_range() {
-        let spec = redirect("fd09::1/128", "fd04::/64", 9000, 9001, Some(7));
+    fn tproxy_rule_v6_with_mark_and_port_range() {
+        let spec = tproxy_spec("fd09::1/128", "fd04::/64", 9000, 9001, Some(7));
         let counter: Value = serde_json::from_str(COUNTER).unwrap();
         assert_eq!(
-            rule_value(redirect_rule(&spec, 3128)),
+            rule_value(tproxy_rule(&spec, 3128, 0x2000)),
             json!([
                 {"match": {"op": "==", "left": {"payload": {"protocol": "ip6", "field": "saddr"}},
                     "right": "fd09::1"}},
@@ -789,24 +858,8 @@ mod tests {
                 {"match": {"op": "==", "left": {"payload": {"protocol": "tcp", "field": "dport"}},
                     "right": {"range": [9000, 9001]}}},
                 {"mangle": {"key": {"ct": {"key": "mark"}}, "value": 7}},
-                counter,
-                {"redirect": {"port": 3128}},
-            ])
-        );
-    }
-
-    #[test]
-    fn proxy_accept_requires_a_dnat_connection_to_the_proxy_port() {
-        let counter: Value = serde_json::from_str(COUNTER).unwrap();
-        assert_eq!(
-            rule_value(proxy_accept_rule(3128)),
-            json!([
-                {"match": {"op": "==", "left": {"meta": {"key": "l4proto"}}, "right": 6}},
-                {"match": {"op": "==", "left": {"payload": {"protocol": "th", "field": "dport"}},
-                    "right": 3128}},
-                {"match": {"op": "in", "left": {"ct": {"key": "status"}}, "right": "dnat"}},
-                {"match": {"op": "==", "left": {"fib": {"result": "type", "flags": ["daddr"]}},
-                    "right": "local"}},
+                {"tproxy": {"family": "ip6", "port": 3128}},
+                or_mark(),
                 counter,
                 {"accept": null},
             ])
@@ -814,14 +867,45 @@ mod tests {
     }
 
     #[test]
-    fn apply_adds_the_nat_chain_and_proxy_redirect() {
+    fn socket_rule_skips_a_bare_syn() {
+        let counter: Value = serde_json::from_str(COUNTER).unwrap();
+        assert_eq!(
+            rule_value(socket_rule(0x2000)),
+            json!([
+                {"match": {"op": "!=",
+                    "left": {"&": [{"payload": {"protocol": "tcp", "field": "flags"}}, 0x12]},
+                    "right": 0x02}},
+                {"match": {"op": "==", "left": {"socket": {"key": "transparent"}}, "right": 1}},
+                or_mark(),
+                counter,
+                {"accept": null},
+            ])
+        );
+    }
+
+    #[test]
+    fn proxy_accept_requires_the_mark() {
+        let counter: Value = serde_json::from_str(COUNTER).unwrap();
+        assert_eq!(
+            rule_value(proxy_accept_rule(0x2000)),
+            json!([
+                {"match": {"op": "==", "left": {"&": [{"meta": {"key": "mark"}}, 0x2000]},
+                    "right": 0x2000}},
+                counter,
+                {"accept": null},
+            ])
+        );
+    }
+
+    #[test]
+    fn apply_adds_the_prerouting_chain_and_proxy_tproxy() {
         let (policy, mut ruleset) = example();
         let s1 =
             SessionRules::for_user(&policy, 1, "alice", "192.168.60.7".parse().unwrap()).unwrap();
         ruleset.sessions = vec![s1];
         let doc = apply(&ruleset);
         let value = to_value(&doc);
-        let nat = value["nftables"]
+        let base = value["nftables"]
             .as_array()
             .unwrap()
             .iter()
@@ -831,79 +915,105 @@ mod tests {
                     .filter(|c| c["name"] == "prerouting")
             })
             .expect("a prerouting chain");
-        assert_eq!(nat["type"], "nat");
-        assert_eq!(nat["hook"], "prerouting");
-        assert_eq!(nat["prio"], -100);
-        assert_eq!(nat["policy"], "accept");
+        assert_eq!(base["type"], "filter");
+        assert_eq!(base["hook"], "prerouting");
+        assert_eq!(base["prio"], -150);
+        assert_eq!(base["policy"], "accept");
         assert_eq!(
             rules_in(&doc, "prerouting"),
-            [json!([
-                {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "wg0"}},
-                {"jump": {"target": "proxy_redirect"}},
-            ])]
+            [
+                clear_mark_on_wg0(),
+                rule_value(socket_rule(0x2000)),
+                json!([
+                    {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "wg0"}},
+                    {"jump": {"target": "proxy_tproxy"}},
+                ])
+            ]
         );
+        // `forward` clears the mark before `client_filter`, so the proxy accept only ever sees
+        // locally delivered traffic.
+        assert_eq!(rules_in(&doc, "forward")[0], clear_mark_on_wg0());
+        assert_ne!(rules_in(&doc, "input")[0], clear_mark_on_wg0());
         let session = &ruleset.sessions[0];
         let expected: Vec<Value> = ruleset
-            .redirects
+            .tproxies
             .iter()
-            .chain(&session.redirects)
-            .map(|r| rule_value(redirect_rule(r, 3128)))
+            .chain(&session.tproxies)
+            .map(|r| rule_value(tproxy_rule(r, 3128, 0x2000)))
             .collect();
         assert_eq!(expected.len(), 2);
-        assert_eq!(rules_in(&doc, "proxy_redirect"), expected);
+        assert_eq!(rules_in(&doc, "proxy_tproxy"), expected);
         // The proxy accept comes right after `ct state established,related accept`.
         assert_eq!(
             rules_in(&doc, "client_filter")[2],
-            rule_value(proxy_accept_rule(3128))
+            rule_value(proxy_accept_rule(0x2000))
         );
     }
 
+    fn clear_mark_on_wg0() -> Value {
+        json!([
+            {"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "wg0"}},
+            {"mangle": {
+                "key": {"meta": {"key": "mark"}},
+                "value": {"&": [{"meta": {"key": "mark"}}, 0xffff_dfff_u32]},
+            }},
+        ])
+    }
+
     #[test]
-    fn session_update_refills_proxy_redirect() {
+    fn session_update_refills_proxy_tproxy_only() {
         let (policy, ruleset) = example();
         let s1 =
             SessionRules::for_user(&policy, 1, "alice", "192.168.60.7".parse().unwrap()).unwrap();
         let doc = update_sessions(&ruleset, &[], &[], std::slice::from_ref(&s1));
-        assert!(outline(&doc).contains(&cmd("flush", "chain", "proxy_redirect")));
+        assert!(outline(&doc).contains(&cmd("flush", "chain", "proxy_tproxy")));
+        // The socket rule stays.
+        assert!(!outline(&doc).contains(&cmd("flush", "chain", "prerouting")));
         let expected: Vec<Value> = ruleset
-            .redirects
+            .tproxies
             .iter()
-            .chain(&s1.redirects)
-            .map(|r| rule_value(redirect_rule(r, 3128)))
+            .chain(&s1.tproxies)
+            .map(|r| rule_value(tproxy_rule(r, 3128, 0x2000)))
             .collect();
-        assert_eq!(rules_in(&doc, "proxy_redirect"), expected);
+        assert_eq!(rules_in(&doc, "proxy_tproxy"), expected);
     }
 
     #[test]
-    fn without_nat_leaves_out_the_nat_chains() {
+    fn without_proxy_leaves_out_the_proxy_rules() {
         let (_, ruleset) = example();
         let full = outline(&apply(&ruleset));
-        let reduced = outline(&apply_without_nat(&ruleset));
-        let is_nat = |(_, _, name): &(String, String, String)| {
-            name == "prerouting" || name == "proxy_redirect"
+        let reduced = outline(&apply_without_proxy(&ruleset));
+        let is_proxy = |(_, _, name): &(String, String, String)| {
+            name == "prerouting" || name == "proxy_tproxy"
         };
-        assert!(full.iter().any(is_nat));
-        let mut kept: Vec<_> = full.into_iter().filter(|c| !is_nat(c)).collect();
-        // The proxy accept needs nft_fib, so one client_filter rule goes too.
-        let rule = ("add".into(), "rule".into(), "client_filter".into());
-        let at = kept.iter().position(|c| *c == rule).unwrap();
-        kept.remove(at);
+        assert!(full.iter().any(is_proxy));
+        let mut kept: Vec<_> = full.into_iter().filter(|c| !is_proxy(c)).collect();
+        // The proxy accept and forward's mark clearing go too.
+        for chain in ["client_filter", "forward"] {
+            let rule = ("add".into(), "rule".into(), chain.into());
+            let at = kept.iter().position(|c| *c == rule).unwrap();
+            kept.remove(at);
+        }
         assert_eq!(kept, reduced);
-        let accept = rule_value(proxy_accept_rule(3128));
+        let accept = rule_value(proxy_accept_rule(0x2000));
         assert!(rules_in(&apply(&ruleset), "client_filter").contains(&accept));
-        assert!(!rules_in(&apply_without_nat(&ruleset), "client_filter").contains(&accept));
+        assert!(!rules_in(&apply_without_proxy(&ruleset), "client_filter").contains(&accept));
     }
 
     #[test]
-    fn no_proxy_port_emits_no_nat_chains() {
+    fn no_proxy_port_emits_no_proxy_rules() {
         let ruleset = Ruleset::from_policy(&Policy::default(), "wg0", &[], None).unwrap();
-        let mentions_nat = |doc: &Nftables| {
+        let mentions_proxy = |doc: &Nftables| {
             let text = serde_json::to_string(doc).unwrap();
-            text.contains("prerouting") || text.contains("proxy_redirect")
+            text.contains("prerouting") || text.contains("proxy_tproxy")
         };
-        assert!(!mentions_nat(&apply(&ruleset)));
-        assert!(!mentions_nat(&apply_without_drop_log(&ruleset)));
-        assert!(!mentions_nat(&update_sessions(&ruleset, &[], &[], &[])));
-        assert!(!to_value(&apply(&ruleset)).to_string().contains("ct status"));
+        assert!(!mentions_proxy(&apply(&ruleset)));
+        assert!(!mentions_proxy(&apply_without_drop_log(&ruleset)));
+        assert!(!mentions_proxy(&update_sessions(&ruleset, &[], &[], &[])));
+        let text = to_value(&apply(&ruleset)).to_string();
+        assert!(
+            !text.contains("tproxy") && !text.contains("socket"),
+            "{text}"
+        );
     }
 }

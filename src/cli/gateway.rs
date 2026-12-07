@@ -10,9 +10,11 @@ use anyhow::{Context, bail};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info, warn};
 
-use super::{CheckArgs, LockArgs, NftArgs, PolicyArgs, PortalArgs, RunArgs, TeardownArgs};
-use crate::firewall::Firewall;
+use super::{
+    CheckArgs, LockArgs, NftArgs, PolicyArgs, PortalArgs, RunArgs, TeardownArgs, TproxyArgs,
+};
 use crate::firewall::ruleset::{Mode, Ruleset, TABLE};
+use crate::firewall::{Firewall, RoutingConfig};
 use crate::policy::Policy;
 use crate::portal::{OidcConfig, PortalConfig, Prepared, Servers};
 use crate::proxy::{self, ProxyConfig};
@@ -21,7 +23,7 @@ use crate::session::{self, Kernel, SessionTable};
 /// How long open portal connections get to finish at shutdown.
 const PORTAL_DRAIN: Duration = Duration::from_secs(2);
 
-fn load(args: &PolicyArgs) -> anyhow::Result<(Policy, Ruleset)> {
+fn load(args: &PolicyArgs, tproxy: &TproxyArgs) -> anyhow::Result<(Policy, Ruleset)> {
     let policy = Policy::load(&args.policy)?;
     let mut ruleset = Ruleset::from_policy(
         &policy,
@@ -32,6 +34,7 @@ fn load(args: &PolicyArgs) -> anyhow::Result<(Policy, Ruleset)> {
     if args.permissive {
         ruleset.mode = Mode::Permissive;
     }
+    ruleset.tproxy_mark = tproxy.tproxy_mark;
     Ok((policy, ruleset))
 }
 
@@ -88,8 +91,8 @@ fn lock(args: &LockArgs) -> anyhow::Result<File> {
 }
 
 /// Checks `nft --version`; with `--nft-skip-version-check`, only that nft runs, and logs it.
-async fn firewall(args: &NftArgs) -> anyhow::Result<Firewall> {
-    let firewall = Firewall::new(&args.nft_path);
+async fn firewall(args: &NftArgs, routing: RoutingConfig) -> anyhow::Result<Firewall> {
+    let firewall = Firewall::new(&args.nft_path, routing);
     let skip = args.nft_skip_version_check;
     let raw = firewall.check_version(skip).await.context("checking nft")?;
     if skip {
@@ -99,14 +102,28 @@ async fn firewall(args: &NftArgs) -> anyhow::Result<Firewall> {
 }
 
 pub async fn check(args: &CheckArgs) -> anyhow::Result<()> {
-    let (_, ruleset) = load(&args.policy)?;
-    firewall(&args.nft).await?;
-    print!("{ruleset}");
+    let (_, ruleset) = load(&args.policy, &args.tproxy)?;
+    let firewall = firewall(&args.nft, args.tproxy.routing()).await?;
+    print!("{}", plan_text(&ruleset, &firewall));
     Ok(())
 }
 
+/// What `check` prints: the ruleset in nft syntax, then (with a proxy port) the policy routing
+/// as `#` comments in `ip` syntax, which `run` installs before the ruleset.
+fn plan_text(ruleset: &Ruleset, firewall: &Firewall) -> String {
+    let mut text = ruleset.to_string();
+    let routing = firewall.planned_routing(ruleset);
+    if !routing.is_empty() {
+        text.push_str("# policy routing, installed before the table\n");
+        for line in routing {
+            text.push_str(&format!("# {line}\n"));
+        }
+    }
+    text
+}
+
 pub async fn run(args: &RunArgs) -> anyhow::Result<()> {
-    let (policy, ruleset) = load(&args.policy)?;
+    let (policy, ruleset) = load(&args.policy, &args.tproxy)?;
     let listen = &args.policy.portal_listen;
     if !policy.users.is_empty() && listen.is_empty() {
         bail!("the policy has users, but the login portal is disabled; set --portal-listen");
@@ -119,7 +136,7 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<()> {
         .with_context(|| format!("external interface {iface:?} not found"))?;
 
     // Fail on a missing nft or capability before any network side effects.
-    let firewall = firewall(&args.nft).await?;
+    let firewall = firewall(&args.nft, args.tproxy.routing()).await?;
     firewall
         .probe()
         .await
@@ -156,6 +173,9 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<()> {
         rules = ruleset.rules.len(),
         mode = ?ruleset.mode,
         proxy_port = ruleset.proxy_port,
+        tproxy_mark = ruleset.proxy_port.map(|_| format!("{:#x}", ruleset.tproxy_mark)),
+        tproxy_table = ruleset.proxy_port.map(|_| args.tproxy.tproxy_table),
+        tproxy_rule_priority = ruleset.proxy_port.map(|_| args.tproxy.tproxy_rule_priority),
         "access provisioned"
     );
     if ruleset.mode == Mode::Permissive {
@@ -241,10 +261,11 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<()> {
 
 pub async fn teardown(args: &TeardownArgs) -> anyhow::Result<()> {
     let _lock = lock(&args.lock)?;
-    let firewall = firewall(&args.nft).await?;
+    // Teardown removes routing by its owner tag, so the table and priority don't matter here.
+    let firewall = firewall(&args.nft, RoutingConfig::default()).await?;
     // The batch is idempotent: it succeeds whether or not the table exists.
     firewall.teardown().await.context("removing table")?;
-    info!(table = TABLE, "table removed");
+    info!(table = TABLE, "table and policy routing removed");
     Ok(())
 }
 
@@ -253,6 +274,14 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    fn tproxy() -> TproxyArgs {
+        TproxyArgs {
+            tproxy_mark: 0x2000,
+            tproxy_table: 3128,
+            tproxy_rule_priority: 3128,
+        }
+    }
 
     fn args(proxy_port: Option<u16>) -> PolicyArgs {
         PolicyArgs {
@@ -266,15 +295,31 @@ mod tests {
 
     #[test]
     fn host_rules_without_proxy_port_name_the_flag() {
-        let err = load(&args(None)).unwrap_err();
+        let err = load(&args(None), &tproxy()).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("--proxy-port"), "{msg}");
         assert!(msg.contains("DRAWBRIDGE_PROXY_PORT"), "{msg}");
     }
 
     #[test]
+    fn check_prints_the_ruleset_and_routing() {
+        let (_, ruleset) = load(&args(Some(3128)), &tproxy()).unwrap();
+        let firewall = Firewall::new("/usr/sbin/nft", tproxy().routing());
+        let text = plan_text(&ruleset, &firewall);
+        assert_eq!(text, include_str!("../../tests/data/example.nft"));
+    }
+
+    #[test]
+    fn check_prints_no_routing_without_a_proxy_port() {
+        let mut ruleset = Ruleset::from_policy(&Policy::default(), "wg0", &[], None).unwrap();
+        ruleset.tproxy_mark = 0x10;
+        let firewall = Firewall::new("/usr/sbin/nft", tproxy().routing());
+        assert_eq!(plan_text(&ruleset, &firewall), ruleset.to_string());
+    }
+
+    #[test]
     fn host_rules_with_proxy_port_load() {
-        let (_, ruleset) = load(&args(Some(3128))).unwrap();
+        let (_, ruleset) = load(&args(Some(3128)), &tproxy()).unwrap();
         assert_eq!(ruleset.proxy_port, Some(3128));
     }
 }

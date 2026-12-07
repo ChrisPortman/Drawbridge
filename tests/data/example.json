@@ -199,6 +199,47 @@
               }
             },
             {
+              "mangle": {
+                "key": {
+                  "meta": {
+                    "key": "mark"
+                  }
+                },
+                "value": {
+                  "&": [
+                    {
+                      "meta": {
+                        "key": "mark"
+                      }
+                    },
+                    4294959103
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "add": {
+        "rule": {
+          "family": "inet",
+          "table": "drawbridge",
+          "chain": "forward",
+          "expr": [
+            {
+              "match": {
+                "left": {
+                  "meta": {
+                    "key": "iifname"
+                  }
+                },
+                "right": "wg0",
+                "op": "=="
+              }
+            },
+            {
               "jump": {
                 "target": "client_filter"
               }
@@ -330,48 +371,16 @@
             {
               "match": {
                 "left": {
-                  "meta": {
-                    "key": "l4proto"
-                  }
+                  "&": [
+                    {
+                      "meta": {
+                        "key": "mark"
+                      }
+                    },
+                    8192
+                  ]
                 },
-                "right": 6,
-                "op": "=="
-              }
-            },
-            {
-              "match": {
-                "left": {
-                  "payload": {
-                    "protocol": "th",
-                    "field": "dport"
-                  }
-                },
-                "right": 3128,
-                "op": "=="
-              }
-            },
-            {
-              "match": {
-                "left": {
-                  "ct": {
-                    "key": "status"
-                  }
-                },
-                "right": "dnat",
-                "op": "in"
-              }
-            },
-            {
-              "match": {
-                "left": {
-                  "fib": {
-                    "result": "type",
-                    "flags": [
-                      "daddr"
-                    ]
-                  }
-                },
-                "right": "local",
+                "right": 8192,
                 "op": "=="
               }
             },
@@ -716,7 +725,7 @@
         "chain": {
           "family": "inet",
           "table": "drawbridge",
-          "name": "proxy_redirect"
+          "name": "proxy_tproxy"
         }
       }
     },
@@ -726,9 +735,9 @@
           "family": "inet",
           "table": "drawbridge",
           "name": "prerouting",
-          "type": "nat",
+          "type": "filter",
           "hook": "prerouting",
-          "prio": -100,
+          "prio": -150,
           "policy": "accept"
         }
       }
@@ -752,8 +761,22 @@
               }
             },
             {
-              "jump": {
-                "target": "proxy_redirect"
+              "mangle": {
+                "key": {
+                  "meta": {
+                    "key": "mark"
+                  }
+                },
+                "value": {
+                  "&": [
+                    {
+                      "meta": {
+                        "key": "mark"
+                      }
+                    },
+                    4294959103
+                  ]
+                }
               }
             }
           ]
@@ -765,7 +788,101 @@
         "rule": {
           "family": "inet",
           "table": "drawbridge",
-          "chain": "proxy_redirect",
+          "chain": "prerouting",
+          "expr": [
+            {
+              "match": {
+                "left": {
+                  "&": [
+                    {
+                      "payload": {
+                        "protocol": "tcp",
+                        "field": "flags"
+                      }
+                    },
+                    18
+                  ]
+                },
+                "right": 2,
+                "op": "!="
+              }
+            },
+            {
+              "match": {
+                "left": {
+                  "socket": {
+                    "key": "transparent"
+                  }
+                },
+                "right": 1,
+                "op": "=="
+              }
+            },
+            {
+              "mangle": {
+                "key": {
+                  "meta": {
+                    "key": "mark"
+                  }
+                },
+                "value": {
+                  "|": [
+                    {
+                      "meta": {
+                        "key": "mark"
+                      }
+                    },
+                    8192
+                  ]
+                }
+              }
+            },
+            {
+              "counter": {
+                "packets": 0,
+                "bytes": 0
+              }
+            },
+            {
+              "accept": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "add": {
+        "rule": {
+          "family": "inet",
+          "table": "drawbridge",
+          "chain": "prerouting",
+          "expr": [
+            {
+              "match": {
+                "left": {
+                  "meta": {
+                    "key": "iifname"
+                  }
+                },
+                "right": "wg0",
+                "op": "=="
+              }
+            },
+            {
+              "jump": {
+                "target": "proxy_tproxy"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "add": {
+        "rule": {
+          "family": "inet",
+          "table": "drawbridge",
+          "chain": "proxy_tproxy",
           "expr": [
             {
               "match": {
@@ -814,15 +931,38 @@
               }
             },
             {
+              "tproxy": {
+                "family": "ip",
+                "port": 3128
+              }
+            },
+            {
+              "mangle": {
+                "key": {
+                  "meta": {
+                    "key": "mark"
+                  }
+                },
+                "value": {
+                  "|": [
+                    {
+                      "meta": {
+                        "key": "mark"
+                      }
+                    },
+                    8192
+                  ]
+                }
+              }
+            },
+            {
               "counter": {
                 "packets": 0,
                 "bytes": 0
               }
             },
             {
-              "redirect": {
-                "port": 3128
-              }
+              "accept": null
             }
           ]
         }

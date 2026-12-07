@@ -16,9 +16,10 @@ clients:
       # Host rules: http by host and path, https by SNI (the proxy on :3128 checks them).
       - dest: [10.10.0.20/32]
         proto: http
-        hosts: [app.example.com/public]
+        hosts: [app.example.com/public, app.example.com/cgi-bin]
       - dest: [10.10.0.20/32]
         proto: https
+        ports: [443, 8443]
         hosts: [secure.example.com]
       # An IP rule for the same backend and port: the https host rule still takes precedence.
       - dest: [10.10.0.20/32]
@@ -35,7 +36,11 @@ clients:
         proto: icmp
       - dest: ["fd00:10::20/128"]
         proto: http
-        hosts: [app.example.com/public]
+        hosts: [app.example.com/public, app.example.com/cgi-bin]
+      - dest: ["fd00:10::20/128"]
+        proto: https
+        ports: [8443]
+        hosts: [secure.example.com]
 
   # Every external client may reach the OIDC provider, so it can log in to the portal.
   - cidr: 172.30.0.0/24

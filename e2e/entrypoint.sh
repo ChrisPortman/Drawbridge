@@ -59,9 +59,32 @@ server)
     echo_tcp 8082
     # Host-rule backends: an HTTP server with distinct paths on 80, an endless HTTP stream on 8083
     # (a long-lived proxied connection) and a TLS server on 443. None of them checks the host.
-    mkdir -p /srv/www/public /srv/www/private
+    mkdir -p /srv/www/public /srv/www/private /srv/www/cgi-bin
     echo public >/srv/www/public/index.html
     echo private >/srv/www/private/index.html
+    # The client address the server sees, which TPROXY keeps (the gateway's own, without it):
+    # `peer` prints its argument (or socat's peer address) without brackets or a v4 mapping.
+    # socat writes IPv6 addresses in full, so a mapped IPv4 address arrives as hex.
+    cat >/usr/local/bin/peer <<'EOF'
+#!/bin/sh
+addr=${1:-$SOCAT_PEERADDR}
+addr=${addr#[}
+addr=${addr%]}
+case $addr in
+0000:0000:0000:0000:0000:ffff:*:*)
+    hex=${addr#0000:0000:0000:0000:0000:ffff:}
+    hi=${hex%:*} lo=${hex#*:}
+    printf '%d.%d.%d.%d\n' "0x${hi%??}" "0x${hi#??}" "0x${lo%??}" "0x${lo#??}"
+    ;;
+*) echo "${addr#::ffff:}" ;;
+esac
+EOF
+    cat >/srv/www/cgi-bin/ip <<'EOF'
+#!/bin/sh
+printf 'Content-Type: text/plain\r\n\r\n'
+/usr/local/bin/peer "$REMOTE_ADDR"
+EOF
+    chmod +x /usr/local/bin/peer /srv/www/cgi-bin/ip
     busybox httpd -p 80 -h /srv/www
     cat >/usr/local/bin/stream <<'EOF'
 #!/bin/sh
@@ -70,6 +93,9 @@ while echo tick; do sleep 1; done
 EOF
     chmod +x /usr/local/bin/stream
     socat TCP6-LISTEN:8083,ipv6only=0,reuseaddr,fork EXEC:/usr/local/bin/stream &
+    # A TLS server that prints the peer address it sees (v4-mapped addresses unmapped), then closes.
+    socat OPENSSL-LISTEN:8443,pf=ip6,ipv6only=0,reuseaddr,fork,verify=0,cert=/etc/drawbridge/portal.crt,key=/etc/drawbridge/portal.key \
+        EXEC:/usr/local/bin/peer &
     (while :; do
         openssl s_server -quiet -www -accept 443 \
             -cert /etc/drawbridge/portal.crt -key /etc/drawbridge/portal.key >/dev/null 2>&1
