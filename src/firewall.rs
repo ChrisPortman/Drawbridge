@@ -3,16 +3,19 @@
 
 mod json;
 mod nft;
+mod routing;
 pub mod ruleset;
 
 pub use nft::NftError;
+pub use routing::{DEFAULT_PRIORITY, DEFAULT_TABLE, RoutingConfig, RoutingError};
 
 use std::path::PathBuf;
 
 use nftables::schema::{NfObject, Nftables};
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 use nft::{MIN_VERSION, Nft, parse_version};
+use routing::Routing;
 use ruleset::{Ruleset, SessionRules};
 
 #[derive(Debug, thiserror::Error)]
@@ -25,10 +28,16 @@ pub enum FirewallError {
     )]
     DropLog { stderr: String },
     #[error(
-        "the kernel rejected the transparent proxy's rules; check that the nft_redir, nft_nat, \
-         nft_fib_inet and nf_conntrack modules are available (built in, or loadable): {stderr}"
+        "the kernel rejected the transparent proxy's rules; check that the nft_tproxy, \
+         nft_socket, nf_tproxy_ipv4 and nf_tproxy_ipv6 modules are available (built in, or \
+         loadable): {stderr}"
     )]
     Proxy { stderr: String },
+    #[error(
+        "can't set up the transparent proxy's policy routing; check that the kernel has \
+         CONFIG_IP_MULTIPLE_TABLES and Drawbridge has CAP_NET_ADMIN: {0}"
+    )]
+    Routing(#[from] RoutingError),
     #[error("nft at {} is v{found}; Drawbridge needs nftables >= {MIN_VERSION}", path.display())]
     UnsupportedVersion { path: PathBuf, found: String },
     #[error(
@@ -39,16 +48,20 @@ pub enum FirewallError {
     UnparseableVersion { path: PathBuf, raw: String },
 }
 
-/// The gateway's handle on nftables, through the `nft` binary at an absolute path.
+/// The gateway's handle on nftables, through the `nft` binary at an absolute path, and on the
+/// transparent proxy's policy routing.
 #[derive(Debug, Clone)]
 pub struct Firewall {
     nft: Nft,
+    /// `None` leaves routing alone: only unit tests, whose fake nft has no kernel behind it.
+    routing: Option<RoutingConfig>,
 }
 
 impl Firewall {
-    pub fn new(nft_path: impl Into<PathBuf>) -> Self {
+    pub fn new(nft_path: impl Into<PathBuf>, routing: RoutingConfig) -> Self {
         Self {
             nft: Nft::new(nft_path),
+            routing: Some(routing),
         }
     }
 
@@ -76,12 +89,23 @@ impl Firewall {
         self.dry_run(&json::teardown()).await
     }
 
-    /// Atomically replaces the gateway table with one implementing `ruleset`. If the kernel
-    /// rejects it but accepts the same batch without the drop log, reports
+    /// Atomically replaces the gateway table with one implementing `ruleset`. The policy routing
+    /// goes in first (with a proxy port; otherwise any left by a previous run is only removed): it
+    /// does nothing until the table marks packets. If the kernel rejects it but accepts the same
+    /// batch without the drop log, reports
     /// [`FirewallError::DropLog`]; failing that, if it accepts the batch without the proxy's rules,
     /// [`FirewallError::Proxy`]. Each dry run leaves out one part only, so a kernel missing both
     /// sets of modules gets the plain rejection.
     pub async fn apply(&self, ruleset: &Ruleset) -> Result<(), FirewallError> {
+        // Without a proxy port there is nothing to install, but a previous run's routing is
+        // still cleared, as the table is.
+        if let Some(config) = self.routing {
+            let entries = match ruleset.proxy_port {
+                Some(_) => routing::plan(ruleset.tproxy_mark, config),
+                None => Vec::new(),
+            };
+            Routing::connect()?.install(&entries).await?;
+        }
         let err = match self.send(&json::apply(ruleset)).await {
             Ok(()) => return Ok(()),
             Err(FirewallError::Nft(NftError::Rejected { stderr })) => stderr,
@@ -92,18 +116,18 @@ impl Firewall {
             Ok(()) => return Err(FirewallError::DropLog { stderr: err }),
             Err(retry) => debug!(error = %retry, "the batch without the drop log was rejected too"),
         }
-        match self.dry_run(&json::apply_without_nat(ruleset)).await {
+        match self.dry_run(&json::apply_without_proxy(ruleset)).await {
             Ok(()) => Err(FirewallError::Proxy { stderr: err }),
             Err(retry) => {
-                debug!(error = %retry, "the batch without the nat chains was rejected too");
+                debug!(error = %retry, "the batch without the proxy's rules was rejected too");
                 Err(NftError::Rejected { stderr: err }.into())
             }
         }
     }
 
     /// Atomically installs `added` sessions, removes the chains of the `removed` session ids, and
-    /// rewrites the dispatch chains and `proxy_redirect` for the `live` sessions, which must
-    /// include `added`, on top of `base`'s client redirects. The table must already exist (see
+    /// rewrites the dispatch chains and `proxy_tproxy` for the `live` sessions, which must
+    /// include `added`, on top of `base`'s client diversions. Never touches the routing. The table must already exist (see
     /// [`Firewall::apply`]).
     pub async fn update_sessions(
         &self,
@@ -116,9 +140,31 @@ impl Firewall {
             .await
     }
 
-    /// Deletes the gateway table. Succeeds whether or not it exists.
+    /// Deletes the gateway table, which succeeds whether or not it exists, then any policy
+    /// routing Drawbridge added. The table goes first, so the gateway fails open even if the
+    /// routing can't be removed; leftover routing does nothing once nothing marks packets, so
+    /// failing to remove it is only logged.
     pub async fn teardown(&self) -> Result<(), FirewallError> {
-        self.send(&json::teardown()).await
+        self.send(&json::teardown()).await?;
+        if self.routing.is_some() {
+            let cleared = async { Routing::connect()?.clear().await }.await;
+            if let Err(e) = cleared {
+                warn!("couldn't remove the transparent proxy's policy routing: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The policy routing [`Firewall::apply`] installs for `ruleset`, for `check` to print.
+    /// Empty without a proxy port.
+    pub(crate) fn planned_routing(&self, ruleset: &Ruleset) -> Vec<String> {
+        match (self.routing, ruleset.proxy_port) {
+            (Some(config), Some(_)) => routing::plan(ruleset.tproxy_mark, config)
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     async fn send(&self, doc: &Nftables<'_>) -> Result<(), FirewallError> {
@@ -161,6 +207,16 @@ mod tests {
     use crate::policy::Policy;
     use nft::tests::fake_nft;
 
+    impl Firewall {
+        /// A firewall that never touches routing, for a fake nft.
+        fn without_routing(nft_path: impl Into<PathBuf>) -> Self {
+            Self {
+                nft: Nft::new(nft_path),
+                routing: None,
+            }
+        }
+    }
+
     fn ruleset() -> Ruleset {
         let policy = Policy::parse(include_str!("../examples/policy.yaml")).unwrap();
         Ruleset::from_policy(
@@ -175,7 +231,7 @@ mod tests {
     /// A fake nft whose `-j -f -` (apply) and `-c -j -f -` (check) runs exit with the given
     /// script fragments.
     fn nft(name: &str, apply: &str, check: &str) -> Firewall {
-        Firewall::new(fake_nft(
+        Firewall::without_routing(fake_nft(
             name,
             &format!(
                 r#"cat >/dev/null
@@ -212,8 +268,8 @@ esac"#
     }
 
     #[tokio::test]
-    async fn proxy_is_blamed_when_only_the_batch_without_nat_passes() {
-        let fw = Firewall::new(fake_nft(
+    async fn proxy_is_blamed_when_only_the_batch_without_the_proxy_passes() {
+        let fw = Firewall::without_routing(fake_nft(
             "fw-proxy",
             &format!(
                 r#"doc=$(cat)
@@ -284,7 +340,7 @@ esac"#
     }
 
     fn version(name: &str, out: &str) -> Firewall {
-        Firewall::new(fake_nft(name, &format!("echo '{out}'")))
+        Firewall::without_routing(fake_nft(name, &format!("echo '{out}'")))
     }
 
     #[tokio::test]
@@ -295,7 +351,7 @@ esac"#
             .unwrap();
         assert_eq!(raw, "nft 2 (new format)");
 
-        let e = Firewall::new("/nonexistent/nft")
+        let e = Firewall::without_routing("/nonexistent/nft")
             .check_version(true)
             .await
             .unwrap_err();

@@ -27,12 +27,20 @@ pub const SESSION_FLOWS_CHAIN: &str = "session_flows";
 pub(crate) const SESSION_CHAIN_PREFIX: &str = "session_";
 /// Priority of the base chains (`filter`).
 pub(crate) const BASE_CHAIN_PRIORITY: i32 = 0;
-/// Nat base chain that sends external-interface traffic to [`PROXY_REDIRECT_CHAIN`], named after
-/// its hook. It runs before the filter chains, so host rules take precedence over IP rules.
-pub(crate) const NAT_CHAIN: &str = "prerouting";
-/// Regular chain redirecting host-rule traffic to the proxy: client redirects, then session
-/// redirects.
-pub const PROXY_REDIRECT_CHAIN: &str = "proxy_redirect";
+/// Filter base chain at the `prerouting` hook, named after it. It marks packets of the proxy's
+/// own (transparent) connections, then sends external-interface traffic to
+/// [`PROXY_TPROXY_CHAIN`]. It runs before `input` and `forward`, so host rules take precedence
+/// over IP rules.
+pub(crate) const PREROUTING_CHAIN: &str = "prerouting";
+/// Priority of [`PREROUTING_CHAIN`]: `mangle` (-150), as a number because nft 0.9.3's JSON takes
+/// no names. TPROXY must run before routing decides where the packet goes.
+pub(crate) const PREROUTING_PRIORITY: i32 = -150;
+/// Regular chain diverting host-rule traffic to the proxy with TPROXY: client rules, then session
+/// rules.
+pub const PROXY_TPROXY_CHAIN: &str = "proxy_tproxy";
+/// The packet mark bit set on traffic diverted to the proxy, which policy routing delivers to the
+/// local proxy socket. Overridable with `--tproxy-mark`.
+pub const DEFAULT_TPROXY_MARK: u32 = 0x2000;
 /// Regular chain, jumped to by each base chain just before its default action, that logs the
 /// packet once per [`LOG_WINDOW`] for each key (see [`LogSet`]). TCP and UDP continue by `goto`
 /// in [`DROP_LOG_PORTS_CHAIN`], whose keys include the destination port.
@@ -262,11 +270,13 @@ pub struct Ruleset {
     pub portal: Vec<SocketAddr>,
     /// Static per-client rules from the policy's `clients`.
     pub rules: Vec<RuleSpec>,
-    /// Port of the transparent proxy that host rules redirect to. Required when the policy has
+    /// Port of the transparent proxy that host rules divert to. Required when the policy has
     /// host rules.
     pub proxy_port: Option<u16>,
-    /// Redirects to the proxy from the policy's `clients` host rules.
-    pub redirects: Vec<RedirectSpec>,
+    /// The single packet mark bit that diverted traffic carries (see [`DEFAULT_TPROXY_MARK`]).
+    pub tproxy_mark: u32,
+    /// Diversions to the proxy from the policy's `clients` host rules.
+    pub tproxies: Vec<TproxySpec>,
     /// Authenticated sessions, each in its own chain. Empty when built from a policy.
     pub sessions: Vec<SessionRules>,
     /// [`Mode::Enforcing`] when built from a policy.
@@ -281,8 +291,8 @@ pub struct SessionRules {
     pub id: u32,
     pub ip: IpAddr,
     pub rules: Vec<RuleSpec>,
-    /// Redirects to the proxy from the user's host rules, each setting the session's ct mark.
-    pub redirects: Vec<RedirectSpec>,
+    /// Diversions to the proxy from the user's host rules, each setting the session's ct mark.
+    pub tproxies: Vec<TproxySpec>,
 }
 
 impl SessionRules {
@@ -292,22 +302,22 @@ impl SessionRules {
         assert_ne!(id, 0, "session id 0 is the unmarked ct mark");
         let user = policy.user(username)?;
         let src = IpNetwork::from(ip);
-        let (mut rules, mut redirects) = (Vec::new(), Vec::new());
+        let (mut rules, mut tproxies) = (Vec::new(), Vec::new());
         for allow in &user.allow {
             let same_family = allow.dest.iter().filter(|d| d.is_ipv4() == ip.is_ipv4());
-            expand(&mut rules, &mut redirects, src, allow, same_family.copied());
+            expand(&mut rules, &mut tproxies, src, allow, same_family.copied());
         }
         for rule in &mut rules {
             rule.mark = Some(id);
         }
-        for redirect in &mut redirects {
-            redirect.mark = Some(id);
+        for spec in &mut tproxies {
+            spec.mark = Some(id);
         }
         Some(SessionRules {
             id,
             ip,
             rules,
-            redirects,
+            tproxies,
         })
     }
 
@@ -317,7 +327,7 @@ impl SessionRules {
 }
 
 /// The protocols an accept rule matches: a policy [`Proto`] other than the host rules' `http`
-/// and `https`, which become redirects to the proxy instead.
+/// and `https`, which become tproxies to the proxy instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleProto {
     Tcp,
@@ -374,20 +384,20 @@ impl RuleSpec {
     }
 }
 
-/// One redirect to the proxy: TCP from `src` to `dst` on destination ports `ports`.
+/// One diversion to the proxy: TCP from `src` to `dst` on destination ports `ports`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RedirectSpec {
+pub struct TproxySpec {
     pub src: IpNetwork,
     pub dst: IpNetwork,
     pub ports: PortSpec,
-    /// `ct mark` to tag redirected connections with (session redirects only).
+    /// `ct mark` to tag diverted connections with (session diversions only).
     pub mark: Option<u32>,
 }
 
 impl Ruleset {
     /// Validates the policy, then expands it into one rule per client × allow entry × dest × port
     /// spec, in policy order. `portal` addresses get an accept rule ahead of the client rules.
-    /// Host rules become redirects to `proxy_port` instead, which is then required.
+    /// Host rules become tproxies to `proxy_port` instead, which is then required.
     pub fn from_policy(
         policy: &Policy,
         external_iface: &str,
@@ -408,13 +418,13 @@ impl Ruleset {
         if has_host_rules && proxy_port.is_none() {
             return Err(RulesetError::ProxyPortRequired);
         }
-        let (mut rules, mut redirects) = (Vec::new(), Vec::new());
+        let (mut rules, mut tproxies) = (Vec::new(), Vec::new());
         for client in &policy.clients {
             let src = normalize(client.cidr);
             for allow in &client.allow {
                 expand(
                     &mut rules,
-                    &mut redirects,
+                    &mut tproxies,
                     src,
                     allow,
                     allow.dest.iter().copied(),
@@ -426,18 +436,19 @@ impl Ruleset {
             portal: portal.to_vec(),
             rules,
             proxy_port,
-            redirects,
+            tproxy_mark: DEFAULT_TPROXY_MARK,
+            tproxies,
             sessions: Vec::new(),
             mode: Mode::Enforcing,
         })
     }
 }
 
-/// Appends one entry per dest × port spec of `allow`, from `src`: a redirect to the proxy for a
+/// Appends one entry per dest × port spec of `allow`, from `src`: a diversion to the proxy for a
 /// host rule (`http`, `https`, with their default ports), otherwise an accept rule.
 fn expand(
     rules: &mut Vec<RuleSpec>,
-    redirects: &mut Vec<RedirectSpec>,
+    tproxies: &mut Vec<TproxySpec>,
     src: IpNetwork,
     allow: &Allow,
     dests: impl Iterator<Item = IpNetwork>,
@@ -446,7 +457,7 @@ fn expand(
         let ports = allow.effective_ports();
         for dest in dests {
             let dst = normalize(dest);
-            redirects.extend(ports.iter().map(|&ports| RedirectSpec {
+            tproxies.extend(ports.iter().map(|&ports| TproxySpec {
                 src,
                 dst,
                 ports,
@@ -516,12 +527,13 @@ fn family(ip: IpAddr) -> &'static str {
     if ip.is_ipv4() { "ip" } else { "ip6" }
 }
 
-/// A redirect rule in `proxy_redirect`, sending matching TCP to the proxy port.
-pub(crate) struct RedirectRule<'a>(pub(crate) &'a RedirectSpec, pub(crate) u16);
+/// A rule in `proxy_tproxy`, diverting matching TCP to the proxy port and marking it for the
+/// policy route. The mark is ORed in, so other users of the packet mark keep their bits.
+pub(crate) struct TproxyRule<'a>(pub(crate) &'a TproxySpec, pub(crate) u16, pub(crate) u32);
 
-impl fmt::Display for RedirectRule<'_> {
+impl fmt::Display for TproxyRule<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let RedirectRule(r, proxy_port) = *self;
+        let TproxyRule(r, proxy_port, mark) = *self;
         let family = family(r.src.ip());
         write!(
             f,
@@ -531,20 +543,52 @@ impl fmt::Display for RedirectRule<'_> {
         if let Some(mark) = r.mark {
             write!(f, " ct mark set {mark:#010x}")?;
         }
-        write!(f, " counter redirect to :{proxy_port}")
+        write!(
+            f,
+            " tproxy {family} to :{proxy_port} meta mark set meta mark | {mark:#010x} counter accept"
+        )
     }
 }
 
-/// The `client_filter` rule accepting connections redirected to the proxy port. Requiring
-/// `ct status dnat` keeps clients from reaching the proxy directly, and `fib daddr type local`
-/// keeps it from accepting a foreign DNAT to the same port in the forward hook.
-pub(crate) struct ProxyAcceptRule(pub(crate) u16);
+/// The first `prerouting` rule: a packet (other than a bare SYN) belonging to one of the
+/// proxy's transparent sockets gets the mark, so policy routing delivers it to that socket. This
+/// covers both the client side after the handshake and backend replies, which arrive on another
+/// interface. A bare SYN never matches, so a direct connection to the listener isn't marked.
+pub(crate) struct SocketRule(pub(crate) u32);
+
+impl fmt::Display for SocketRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "tcp flags & (syn | ack) != syn socket transparent 1 meta mark set meta mark | {:#010x} counter accept",
+            self.0
+        )
+    }
+}
+
+/// Clears the mark bit on traffic from the external interface. In `prerouting` (before the
+/// socket and TPROXY rules) it keeps anyone else's use of the bit from reaching the proxy
+/// accept; in `forward` it makes sure that accept only ever applies to traffic delivered
+/// locally: a diverted packet that was forwarded instead (the policy routing missing) meets the
+/// ordinary rules and the default action, not the proxy accept.
+pub(crate) struct ClearMarkRule(pub(crate) u32);
+
+impl fmt::Display for ClearMarkRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "meta mark set meta mark & {:#010x}", !self.0)
+    }
+}
+
+/// The `client_filter` rule accepting traffic diverted to the proxy. Only `prerouting` sets the
+/// mark, and only on host-rule traffic and the proxy's established sockets, so a direct
+/// connection to the proxy port meets the default action.
+pub(crate) struct ProxyAcceptRule(pub(crate) u32);
 
 impl fmt::Display for ProxyAcceptRule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "meta l4proto tcp th dport {} ct status dnat fib daddr type local counter accept",
+            "meta mark & {0:#010x} == {0:#010x} counter accept",
             self.0
         )
     }
@@ -605,32 +649,46 @@ impl fmt::Display for Ruleset {
                 f,
                 "\t\ttype filter hook {hook} priority {BASE_CHAIN_PRIORITY}; policy accept;"
             )?;
+            if hook == "forward" && self.proxy_port.is_some() {
+                writeln!(
+                    f,
+                    "\t\tiifname \"{iface}\" {}",
+                    ClearMarkRule(self.tproxy_mark)
+                )?;
+            }
             writeln!(f, "\t\tiifname \"{iface}\" jump {FILTER_CHAIN}")?;
             writeln!(f, "\t\tiifname \"{iface}\" jump {DROP_LOG_CHAIN}")?;
             writeln!(f, "\t\tiifname \"{iface}\" counter {}", self.mode.verdict())?;
             writeln!(f, "\t}}")?;
         }
-        // Without a proxy port there are no nat chains, so kernels without nat still work.
+        // Without a proxy port there is no prerouting chain, so kernels without TPROXY still run
+        // policies without host rules.
         if let Some(port) = self.proxy_port {
-            writeln!(f, "\tchain {NAT_CHAIN} {{")?;
+            writeln!(f, "\tchain {PREROUTING_CHAIN} {{")?;
             writeln!(
                 f,
-                "\t\ttype nat hook {NAT_CHAIN} priority dstnat; policy accept;"
+                "\t\ttype filter hook {PREROUTING_CHAIN} priority mangle; policy accept;"
             )?;
-            writeln!(f, "\t\tiifname \"{iface}\" jump {PROXY_REDIRECT_CHAIN}")?;
+            writeln!(
+                f,
+                "\t\tiifname \"{iface}\" {}",
+                ClearMarkRule(self.tproxy_mark)
+            )?;
+            writeln!(f, "\t\t{}", SocketRule(self.tproxy_mark))?;
+            writeln!(f, "\t\tiifname \"{iface}\" jump {PROXY_TPROXY_CHAIN}")?;
             writeln!(f, "\t}}")?;
-            writeln!(f, "\tchain {PROXY_REDIRECT_CHAIN} {{")?;
-            let session_redirects = self.sessions.iter().flat_map(|s| &s.redirects);
-            for redirect in self.redirects.iter().chain(session_redirects) {
-                writeln!(f, "\t\t{}", RedirectRule(redirect, port))?;
+            writeln!(f, "\tchain {PROXY_TPROXY_CHAIN} {{")?;
+            let session_tproxies = self.sessions.iter().flat_map(|s| &s.tproxies);
+            for spec in self.tproxies.iter().chain(session_tproxies) {
+                writeln!(f, "\t\t{}", TproxyRule(spec, port, self.tproxy_mark))?;
             }
             writeln!(f, "\t}}")?;
         }
         writeln!(f, "\tchain {FILTER_CHAIN} {{")?;
         writeln!(f, "\t\tct mark != 0x00000000 goto {SESSION_FLOWS_CHAIN}")?;
         writeln!(f, "\t\tct state established,related accept")?;
-        if let Some(port) = self.proxy_port {
-            writeln!(f, "\t\t{}", ProxyAcceptRule(port))?;
+        if self.proxy_port.is_some() {
+            writeln!(f, "\t\t{}", ProxyAcceptRule(self.tproxy_mark))?;
         }
         for &addr in &self.portal {
             writeln!(f, "\t\t{}", PortalRule(addr))?;
@@ -1015,7 +1073,7 @@ users:
         ));
         // A policy without host rules needs none.
         let mut no_hosts = host_policy();
-        no_hosts.clients.truncate(0);
+        no_hosts.clients.clear();
         no_hosts.users.clear();
         assert!(Ruleset::from_policy(&no_hosts, "wg0", &[], None).is_ok());
     }
@@ -1036,47 +1094,47 @@ users:
         );
     }
 
-    fn redirect_strings(redirects: &[RedirectSpec]) -> Vec<String> {
-        redirects
+    fn tproxy_strings(tproxies: &[TproxySpec]) -> Vec<String> {
+        tproxies
             .iter()
-            .map(|r| RedirectRule(r, 3128).to_string())
+            .map(|r| TproxyRule(r, 3128, 0x2000).to_string())
             .collect()
     }
 
     #[test]
-    fn renders_client_redirects_with_default_ports() {
+    fn renders_client_tproxies_with_default_ports() {
         assert_eq!(
-            redirect_strings(&host_ruleset().redirects),
+            tproxy_strings(&host_ruleset().tproxies),
             [
-                "ip saddr 10.0.0.0/24 ip daddr 10.1.0.0/16 tcp dport 443 counter redirect to :3128",
-                "ip saddr 10.0.0.0/24 ip daddr 10.2.0.5/32 tcp dport 8080 counter redirect to :3128",
-                "ip saddr 10.0.0.0/24 ip daddr 10.2.0.5/32 tcp dport 9000-9001 counter redirect to :3128",
-                "ip6 saddr fd00::/64 ip6 daddr fd01::/64 tcp dport 80 counter redirect to :3128",
+                "ip saddr 10.0.0.0/24 ip daddr 10.1.0.0/16 tcp dport 443 tproxy ip to :3128 meta mark set meta mark | 0x00002000 counter accept",
+                "ip saddr 10.0.0.0/24 ip daddr 10.2.0.5/32 tcp dport 8080 tproxy ip to :3128 meta mark set meta mark | 0x00002000 counter accept",
+                "ip saddr 10.0.0.0/24 ip daddr 10.2.0.5/32 tcp dport 9000-9001 tproxy ip to :3128 meta mark set meta mark | 0x00002000 counter accept",
+                "ip6 saddr fd00::/64 ip6 daddr fd01::/64 tcp dport 80 tproxy ip6 to :3128 meta mark set meta mark | 0x00002000 counter accept",
             ]
         );
     }
 
     #[test]
-    fn session_redirects_follow_the_login_family_and_mark() {
+    fn session_tproxies_follow_the_login_family_and_mark() {
         let policy = host_policy();
         let v4 = SessionRules::for_user(&policy, 7, "bob", "10.9.0.1".parse().unwrap()).unwrap();
         assert_eq!(
-            redirect_strings(&v4.redirects),
+            tproxy_strings(&v4.tproxies),
             [
-                "ip saddr 10.9.0.1/32 ip daddr 10.4.0.0/16 tcp dport 443 ct mark set 0x00000007 counter redirect to :3128"
+                "ip saddr 10.9.0.1/32 ip daddr 10.4.0.0/16 tcp dport 443 ct mark set 0x00000007 tproxy ip to :3128 meta mark set meta mark | 0x00002000 counter accept"
             ]
         );
         let v6 = SessionRules::for_user(&policy, 8, "bob", "fd09::1".parse().unwrap()).unwrap();
         assert_eq!(
-            redirect_strings(&v6.redirects),
+            tproxy_strings(&v6.tproxies),
             [
-                "ip6 saddr fd09::1/128 ip6 daddr fd04::/64 tcp dport 443 ct mark set 0x00000008 counter redirect to :3128"
+                "ip6 saddr fd09::1/128 ip6 daddr fd04::/64 tcp dport 443 ct mark set 0x00000008 tproxy ip6 to :3128 meta mark set meta mark | 0x00002000 counter accept"
             ]
         );
     }
 
     #[test]
-    fn renders_nat_chain_redirects_and_proxy_accept() {
+    fn renders_prerouting_tproxies_and_proxy_accept() {
         let mut rs = host_ruleset();
         rs.sessions = vec![
             SessionRules::for_user(&host_policy(), 7, "bob", "10.9.0.1".parse().unwrap()).unwrap(),
@@ -1084,22 +1142,24 @@ users:
         let text = rs.to_string();
         assert!(text.contains(
             "\tchain prerouting {
-\t\ttype nat hook prerouting priority dstnat; policy accept;
-\t\tiifname \"wg0\" jump proxy_redirect
+\t\ttype filter hook prerouting priority mangle; policy accept;
+\t\tiifname \"wg0\" meta mark set meta mark & 0xffffdfff
+\t\ttcp flags & (syn | ack) != syn socket transparent 1 meta mark set meta mark | 0x00002000 counter accept
+\t\tiifname \"wg0\" jump proxy_tproxy
 \t}
-\tchain proxy_redirect {
-\t\tip saddr 10.0.0.0/24 ip daddr 10.1.0.0/16 tcp dport 443 counter redirect to :3128
-\t\tip saddr 10.0.0.0/24 ip daddr 10.2.0.5/32 tcp dport 8080 counter redirect to :3128
-\t\tip saddr 10.0.0.0/24 ip daddr 10.2.0.5/32 tcp dport 9000-9001 counter redirect to :3128
-\t\tip6 saddr fd00::/64 ip6 daddr fd01::/64 tcp dport 80 counter redirect to :3128
-\t\tip saddr 10.9.0.1/32 ip daddr 10.4.0.0/16 tcp dport 443 ct mark set 0x00000007 counter redirect to :3128
+\tchain proxy_tproxy {
+\t\tip saddr 10.0.0.0/24 ip daddr 10.1.0.0/16 tcp dport 443 tproxy ip to :3128 meta mark set meta mark | 0x00002000 counter accept
+\t\tip saddr 10.0.0.0/24 ip daddr 10.2.0.5/32 tcp dport 8080 tproxy ip to :3128 meta mark set meta mark | 0x00002000 counter accept
+\t\tip saddr 10.0.0.0/24 ip daddr 10.2.0.5/32 tcp dport 9000-9001 tproxy ip to :3128 meta mark set meta mark | 0x00002000 counter accept
+\t\tip6 saddr fd00::/64 ip6 daddr fd01::/64 tcp dport 80 tproxy ip6 to :3128 meta mark set meta mark | 0x00002000 counter accept
+\t\tip saddr 10.9.0.1/32 ip daddr 10.4.0.0/16 tcp dport 443 ct mark set 0x00000007 tproxy ip to :3128 meta mark set meta mark | 0x00002000 counter accept
 \t}
 "
         ), "{text}");
         assert!(
             text.contains(
                 "\t\tct state established,related accept
-\t\tmeta l4proto tcp th dport 3128 ct status dnat fib daddr type local counter accept
+\t\tmeta mark & 0x00002000 == 0x00002000 counter accept
 \t\tip saddr 10.0.0.0/24"
             ),
             "{text}"
@@ -1107,20 +1167,37 @@ users:
     }
 
     #[test]
+    fn tproxy_mark_follows_the_ruleset() {
+        let mut rs = host_ruleset();
+        rs.tproxy_mark = 0x10;
+        let text = rs.to_string();
+        assert!(
+            text.contains("meta mark set meta mark | 0x00000010 counter accept"),
+            "{text}"
+        );
+        assert!(
+            text.contains("meta mark & 0x00000010 == 0x00000010 counter accept"),
+            "{text}"
+        );
+        assert!(!text.contains("0x00002000"), "{text}");
+    }
+
+    #[test]
     fn no_proxy_port_renders_no_proxy_accept() {
         let text = Ruleset::from_policy(&Policy::default(), "wg0", &[], None)
             .unwrap()
             .to_string();
-        assert!(!text.contains("ct status dnat"), "{text}");
-        assert!(!text.contains("proxy_redirect"), "{text}");
-        assert!(!text.contains("type nat"), "{text}");
+        assert!(!text.contains("meta mark"), "{text}");
+        assert!(!text.contains("proxy_tproxy"), "{text}");
+        assert!(!text.contains("prerouting"), "{text}");
     }
 
     #[test]
     fn renders_example() {
-        assert_eq!(
-            example().to_string(),
-            include_str!("../../tests/data/example.nft")
-        );
+        // The golden is `check`'s output, which goes on with the policy routing.
+        let golden = include_str!("../../tests/data/example.nft");
+        let text = example().to_string();
+        assert!(golden.starts_with(&text), "{text}");
+        assert!(golden[text.len()..].starts_with("# policy routing"));
     }
 }

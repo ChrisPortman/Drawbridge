@@ -1,8 +1,10 @@
-//! Transparent proxy for host rules (ADR 0004).
+//! Transparent proxy for host rules (ADR 0004, ADR 0005).
 //!
-//! nftables redirects flows that a host rule covers to [`ProxyConfig`]'s listener. The proxy
-//! reads the connection's original destination, decides from the TLS SNI whether a client or
-//! session host rule allows it, and either splices it to that destination or resets it.
+//! nftables diverts flows that a host rule covers to [`ProxyConfig`]'s listener with TPROXY, so
+//! the accepted socket's local address is the client's original destination. The proxy decides
+//! from the TLS SNI (or the HTTP request) whether a client or session host rule allows it, and
+//! either splices it to that destination or resets it. It connects upstream as the client (its
+//! source address, `IP_TRANSPARENT`), so firewalls past the gateway see the client's address.
 
 mod droplog;
 mod http;
@@ -11,12 +13,11 @@ pub(crate) mod sni;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ipnetwork::IpNetwork;
-use nix::sys::socket::{getsockopt, setsockopt, sockopt};
+use nix::sys::socket::{setsockopt, sockopt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::watch;
@@ -46,10 +47,19 @@ const MAX_CONNECTIONS: usize = 4096;
 /// take every slot.
 const MAX_PER_SOURCE: usize = 256;
 
-/// Binds the proxy's dual-stack listener on `[::]:<port>` (`IPV6_V6ONLY=0`).
+/// Binds the proxy's dual-stack, transparent listener on `[::]:<port>` (`IPV6_V6ONLY=0`,
+/// `IP_TRANSPARENT`, which needs CAP_NET_ADMIN), so it accepts connections TPROXY diverts to it
+/// whatever their destination.
 pub(crate) fn bind(port: u16) -> io::Result<TcpListener> {
+    listen(port, true)
+}
+
+fn listen(port: u16, transparent: bool) -> io::Result<TcpListener> {
     let socket = TcpSocket::new_v6()?;
     setsockopt(&socket, sockopt::Ipv6V6Only, &false)?;
+    if transparent {
+        setsockopt(&socket, sockopt::IpTransparent, &true)?;
+    }
     socket.set_reuseaddr(true)?;
     socket.bind(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port))?;
     socket.listen(LISTEN_BACKLOG)
@@ -80,14 +90,16 @@ impl ProxyConfig {
     /// it serves.
     pub(crate) async fn run(self) {
         let proxy = Arc::new(self.proxy);
+        // The listener's port on every address it is bound to (see `is_proxy_itself`).
+        let listening = self.listener.local_addr().ok();
         let mut conns = JoinSet::new();
         loop {
             tokio::select! {
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, peer)) => {
-                        let orig = original_dst(&stream, peer);
-                        let local = stream.local_addr().ok();
-                        conns.spawn(proxy.clone().admit(stream, peer, orig, local));
+                        // With TPROXY, the local address is where the client was going.
+                        let orig = stream.local_addr().ok();
+                        conns.spawn(proxy.clone().admit(stream, peer, orig, listening));
                     }
                     Err(e) => {
                         tracing::warn!("proxy accept failed: {e}");
@@ -97,26 +109,6 @@ impl ProxyConfig {
                 Some(_) = conns.join_next() => {}
             }
         }
-    }
-}
-
-/// The destination the client aimed at before nftables redirected it, if it was redirected.
-fn original_dst(stream: &TcpStream, peer: SocketAddr) -> Option<SocketAddr> {
-    let fd = stream.as_fd();
-    if canonical(peer).is_ipv4() {
-        let sin = getsockopt(&fd, sockopt::OriginalDst).ok()?;
-        Some(SocketAddr::V4(std::net::SocketAddrV4::new(
-            u32::from_be(sin.sin_addr.s_addr).into(),
-            u16::from_be(sin.sin_port),
-        )))
-    } else {
-        let sin6 = getsockopt(&fd, sockopt::Ip6tOriginalDst).ok()?;
-        Some(SocketAddr::V6(std::net::SocketAddrV6::new(
-            sin6.sin6_addr.s6_addr.into(),
-            u16::from_be(sin6.sin6_port),
-            0,
-            0,
-        )))
     }
 }
 
@@ -318,10 +310,12 @@ impl Proxy {
     ) {
         let peer = canonical(peer);
         let local = local.map(canonical);
-        let dst = match orig.map(canonical) {
-            Some(dst) if !is_proxy_itself(dst, local) => dst,
+        let orig = orig.map(canonical);
+        let dst_local = orig.is_some_and(|dst| is_local(dst.ip()));
+        let dst = match orig {
+            Some(dst) if !is_proxy_itself(dst, dst_local, local) => dst,
             _ => {
-                tracing::debug!("proxy: {peer} has no original destination; resetting");
+                tracing::debug!("proxy: {peer} connected to the proxy itself; resetting");
                 return reset(client);
             }
         };
@@ -378,9 +372,20 @@ impl Proxy {
         splice(client, upstream, &buf, grant, sessions).await;
     }
 
-    /// Connects to `dst` for `peer` within the timeout; failures are logged at debug.
+    /// Connects to `dst` for `peer` within the timeout, from `peer`'s address so the upstream
+    /// sees the client (an ephemeral port, so its conntrack entry can't clash with the client
+    /// side's). A `dst` on the gateway itself is connected to from the gateway: a reply to the
+    /// client's address would be routed straight back to the client. Failures are logged at
+    /// debug.
     async fn connect_upstream(&self, peer: SocketAddr, dst: SocketAddr) -> Option<TcpStream> {
-        match tokio::time::timeout(self.timeout, TcpStream::connect(dst)).await {
+        let connect = async {
+            if is_local(dst.ip()) {
+                TcpStream::connect(dst).await
+            } else {
+                connect_as(peer.ip(), dst).await
+            }
+        };
+        match tokio::time::timeout(self.timeout, connect).await {
             Ok(Ok(upstream)) => Some(upstream),
             Ok(Err(e)) => {
                 tracing::debug!("proxy: connecting {peer} to {dst} failed: {e}");
@@ -394,14 +399,53 @@ impl Proxy {
     }
 }
 
-/// Whether `dst` is the proxy's own listener: its accepted address, or any of the host's own
-/// addresses on its port (the listener is bound to all of them). Connecting there would loop.
-fn is_proxy_itself(dst: SocketAddr, local: Option<SocketAddr>) -> bool {
-    let Some(local) = local else {
-        return true;
+/// A connection to `dst` whose source address is `src`, another host's (`IP_TRANSPARENT`,
+/// which needs CAP_NET_ADMIN). `IP_BIND_ADDRESS_NO_PORT` leaves the port to `connect`, which
+/// picks one free for this destination.
+async fn connect_as(src: IpAddr, dst: SocketAddr) -> io::Result<TcpStream> {
+    let socket = if dst.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
     };
-    // Only a local address can be bound (without IP_FREEBIND).
-    dst == local || (dst.port() == local.port() && std::net::UdpSocket::bind((dst.ip(), 0)).is_ok())
+    setsockopt(&socket, sockopt::IpTransparent, &true)?;
+    setsockopt(&socket, sockopt::IpBindAddressNoPort, &true)?;
+    socket.bind(SocketAddr::new(src.to_canonical(), 0))?;
+    socket.connect(dst).await
+}
+
+/// Whether `dst` is the proxy's own listener: one of the host's addresses on `listening`'s port
+/// (the listener is bound to all of them). Connecting there would loop. With no listening
+/// address, nothing can be told apart, so everything counts as the proxy. `dst_local` is
+/// [`is_local`] for `dst`.
+fn is_proxy_itself(dst: SocketAddr, dst_local: bool, listening: Option<SocketAddr>) -> bool {
+    listening.is_none_or(|l| dst.port() == l.port() && dst_local)
+}
+
+/// Whether `ip` is one of this host's addresses: loopback, or assigned to an interface.
+/// Addresses that are only `local` routes (AnyIP) don't count. If the interfaces can't be
+/// listed, every address counts: the proxy then resets connections to its own port and
+/// connects upstream from the gateway, rather than risk a loop.
+fn is_local(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() {
+        return true;
+    }
+    let addrs = match nix::ifaddrs::getifaddrs() {
+        Ok(addrs) => addrs,
+        Err(e) => {
+            tracing::warn!("proxy: listing the gateway's addresses failed: {e}");
+            return true;
+        }
+    };
+    addrs.filter_map(|a| a.address).any(|addr| {
+        let found = match (addr.as_sockaddr_in(), addr.as_sockaddr_in6()) {
+            (Some(v4), _) => IpAddr::from(v4.ip()),
+            (_, Some(v6)) => IpAddr::from(v6.ip()),
+            _ => return false,
+        };
+        found == ip
+    })
 }
 
 /// `None` if no rule in `rules` allows `host` at `dst`; otherwise whether one also allows `path`
@@ -906,9 +950,47 @@ clients:
         drop(first);
     }
 
+    #[test]
+    fn local_addresses() {
+        assert!(is_local("127.0.0.1".parse().unwrap()));
+        assert!(is_local("127.0.0.2".parse().unwrap()));
+        assert!(is_local("::1".parse().unwrap()));
+        assert!(is_local("::ffff:127.0.0.1".parse().unwrap()));
+        // TEST-NET-3 and the documentation prefix are never assigned.
+        assert!(!is_local("203.0.113.9".parse().unwrap()));
+        assert!(!is_local("2001:db8::9".parse().unwrap()));
+        let assigned = nix::ifaddrs::getifaddrs()
+            .unwrap()
+            .filter_map(|a| a.address?.as_sockaddr_in().map(|v4| IpAddr::from(v4.ip())))
+            .find(|ip| !ip.is_loopback());
+        if let Some(ip) = assigned {
+            assert!(is_local(ip), "{ip}");
+        }
+    }
+
+    #[test]
+    fn proxy_itself_is_a_local_address_on_its_port() {
+        let listening = Some("[::]:3128".parse().unwrap());
+        let at = |s: &str| {
+            let dst: SocketAddr = s.parse().unwrap();
+            is_proxy_itself(dst, is_local(dst.ip()), listening)
+        };
+        assert!(at("127.0.0.1:3128"));
+        assert!(at("[::1]:3128"));
+        // TPROXY keeps the destination: a backend on the proxy's port number is not the proxy.
+        assert!(!at("203.0.113.9:3128"));
+        assert!(!at("127.0.0.1:443"));
+        assert!(is_proxy_itself(
+            "203.0.113.9:443".parse().unwrap(),
+            false,
+            None
+        ));
+    }
+
     #[tokio::test]
     async fn bind_is_dual_stack() {
-        let listener = bind(0).unwrap();
+        // Without IP_TRANSPARENT, which needs CAP_NET_ADMIN.
+        let listener = listen(0, false).unwrap();
         let port = listener.local_addr().unwrap().port();
         TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let (_, peer) = listener.accept().await.unwrap();

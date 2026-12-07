@@ -14,9 +14,9 @@ use std::process::{Command, Stdio};
 use tokio::sync::Mutex;
 
 use drawbridge::firewall::{
-    Firewall,
+    Firewall, RoutingConfig,
     ruleset::{
-        FILTER_CHAIN, LOG_SETS, Mode, PROXY_REDIRECT_CHAIN, Ruleset, SESSION_FLOWS_CHAIN,
+        FILTER_CHAIN, LOG_SETS, Mode, PROXY_TPROXY_CHAIN, Ruleset, SESSION_FLOWS_CHAIN,
         SESSIONS_CHAIN, SessionRules, TABLE,
     },
 };
@@ -26,16 +26,56 @@ const PORTAL: &str = "192.168.50.1:8443";
 const PROXY_PORT: u16 = 3128;
 
 /// Chains without sessions: 2 filter base chains, client_filter, session_flows, sessions, the 2
-/// log chains, the nat prerouting chain and proxy_redirect.
+/// log chains, the prerouting chain and proxy_tproxy.
 const CHAINS: usize = 9;
-/// Rules outside client_filter and proxy_redirect: 3 per filter base chain (filter jump, log
-/// jump, default action), the nat chain's jump, and in the log chains 2 gotos and a log and a miss
-/// rule per set.
-const FIXED_RULES: usize = 2 * 3 + 1 + 2 + 2 * LOG_SETS.len();
+/// Rules outside client_filter and proxy_tproxy: 3 per filter base chain (filter jump, log
+/// jump, default action), forward's mark clearing, the prerouting chain's mark clearing, socket
+/// rule and jump, and in the log chains 2 gotos and a log and a miss rule per set.
+const FIXED_RULES: usize = 2 * 3 + 1 + 3 + 2 + 2 * LOG_SETS.len();
 
-/// The `nft` the tests drive, as the gateway would.
+/// The `nft` the tests drive, as the gateway would, with the default policy routing.
 fn firewall() -> Firewall {
-    Firewall::new("/usr/sbin/nft")
+    Firewall::new("/usr/sbin/nft", RoutingConfig::default())
+}
+
+/// Runs `ip` with `args`, panicking on failure, and returns its output.
+fn ip(args: &[&str]) -> String {
+    let out = Command::new("ip").args(args).output().expect("ip binary");
+    assert!(
+        out.status.success(),
+        "ip {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The policy routing rules (both families) whose `ip rule` line contains `needle`.
+fn rules_with(needle: &str) -> Vec<String> {
+    [ip(&["-4", "rule", "show"]), ip(&["-6", "rule", "show"])]
+        .concat()
+        .lines()
+        .filter(|l| l.contains(needle))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The routes (both families, every table) whose `ip route` line contains `needle`.
+fn routes_with(needle: &str) -> Vec<String> {
+    let all = ["table", "all"];
+    [
+        ip(&[&["-4", "route", "show"], &all[..]].concat()),
+        ip(&[&["-6", "route", "show"], &all[..]].concat()),
+    ]
+    .concat()
+    .lines()
+    .filter(|l| l.contains(needle))
+    .map(str::to_string)
+    .collect()
+}
+
+/// `lo` must be up for the local routes to mean anything in a fresh namespace.
+fn loopback_up() {
+    ip(&["link", "set", "lo", "up"]);
 }
 
 /// The tests share one kernel table, so they must not run concurrently.
@@ -104,12 +144,12 @@ async fn apply_and_teardown() {
     assert_eq!(count(&listing, "chain"), CHAINS);
     assert_eq!(count(&listing, "set"), LOG_SETS.len());
     // In client_filter: the session-flows goto, ct, proxy accept, portal, per-client rules and
-    // sessions jump; then the client redirects.
+    // sessions jump; then the client TPROXY rules.
     assert_eq!(
         count(&listing, "rule"),
-        FIXED_RULES + 4 + ruleset.rules.len() + 1 + ruleset.redirects.len()
+        FIXED_RULES + 4 + ruleset.rules.len() + 1 + ruleset.tproxies.len()
     );
-    assert!(!ruleset.redirects.is_empty());
+    assert!(!ruleset.tproxies.is_empty());
     assert!(nft_json(&["list", "chain", "inet", TABLE, FILTER_CHAIN]).is_some());
     // What the kernel holds must match the reviewed golden listing, so the JSON encoding
     // can't drift from what `check` renders.
@@ -121,6 +161,91 @@ async fn apply_and_teardown() {
     fw.teardown().await.unwrap();
     assert!(nft_json(&["list", "table", "inet", TABLE]).is_none());
     // Teardown is idempotent: a missing table is success.
+    fw.teardown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN; run inside `sudo unshare -n`"]
+async fn policy_routing_follows_apply_and_teardown() {
+    let _guard = KERNEL.lock().await;
+    loopback_up();
+    let fw = firewall();
+    let policy = Policy::parse(include_str!("../examples/policy.yaml")).unwrap();
+    let ruleset = Ruleset::from_policy(&policy, "wg0", &[], Some(PROXY_PORT)).unwrap();
+
+    // Twice: the second apply finds its own routing and replaces it.
+    fw.apply(&ruleset).await.unwrap();
+    fw.apply(&ruleset).await.unwrap();
+    let rules = rules_with("proto 219");
+    assert_eq!(rules.len(), 2, "{rules:?}");
+    for rule in &rules {
+        assert!(rule.starts_with("3128:"), "{rule}");
+        assert!(rule.contains("fwmark 0x2000/0x2000 lookup 3128"), "{rule}");
+    }
+    let routes = routes_with("proto 219");
+    assert_eq!(routes.len(), 2, "{routes:?}");
+    for route in &routes {
+        assert!(
+            route.starts_with("local default dev lo table 3128"),
+            "{route}"
+        );
+    }
+
+    fw.teardown().await.unwrap();
+    assert!(nft_json(&["list", "table", "inet", TABLE]).is_none());
+    assert_eq!(rules_with("proto 219"), Vec::<String>::new());
+    assert_eq!(routes_with("proto 219"), Vec::<String>::new());
+    // With nothing left to remove, teardown still succeeds.
+    fw.teardown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN; run inside `sudo unshare -n`"]
+async fn apply_replaces_tagged_leftovers_and_keeps_other_routing() {
+    let _guard = KERNEL.lock().await;
+    loopback_up();
+    // A previous run's routing at other settings, and someone else's rule on the same mark.
+    ip(&[
+        "rule", "add", "fwmark", "0x1/0x1", "lookup", "77", "priority", "500", "protocol", "219",
+    ]);
+    ip(&[
+        "route", "add", "local", "default", "dev", "lo", "table", "77", "protocol", "219",
+    ]);
+    ip(&[
+        "rule",
+        "add",
+        "fwmark",
+        "0x2000/0x2000",
+        "lookup",
+        "99",
+        "priority",
+        "600",
+    ]);
+
+    let fw = firewall();
+    let policy = Policy::parse(include_str!("../examples/policy.yaml")).unwrap();
+    let ruleset = Ruleset::from_policy(&policy, "wg0", &[], Some(PROXY_PORT)).unwrap();
+    fw.apply(&ruleset).await.unwrap();
+
+    let ours = rules_with("proto 219");
+    assert_eq!(ours.len(), 2, "{ours:?}");
+    assert!(ours.iter().all(|r| r.contains("lookup 3128")), "{ours:?}");
+    assert!(routes_with("table 77").is_empty());
+    assert_eq!(rules_with("lookup 99").len(), 1);
+
+    fw.teardown().await.unwrap();
+    assert_eq!(rules_with("lookup 99").len(), 1);
+    ip(&["rule", "del", "priority", "600"]);
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN; run inside `sudo unshare -n`"]
+async fn no_proxy_port_installs_no_routing() {
+    let _guard = KERNEL.lock().await;
+    let fw = firewall();
+    let ruleset = Ruleset::from_policy(&Policy::default(), "wg0", &[], None).unwrap();
+    fw.apply(&ruleset).await.unwrap();
+    assert_eq!(rules_with("proto 219"), Vec::<String>::new());
     fw.teardown().await.unwrap();
 }
 
@@ -161,10 +286,10 @@ async fn apply_large_policy() {
 
     fw.apply(&ruleset).await.unwrap();
     let listing = nft_json(&["list", "table", "inet", TABLE]).expect("table exists");
-    // No proxy port, so no nat chain and no jump to proxy_redirect.
+    // No proxy port, so no mark clearing, prerouting chain, socket rule or jump to proxy_tproxy.
     assert_eq!(
         count(&listing, "rule"),
-        FIXED_RULES - 1 + 2 + ruleset.rules.len() + 1
+        FIXED_RULES - 4 + 2 + ruleset.rules.len() + 1
     );
 
     fw.teardown().await.unwrap();
@@ -218,9 +343,9 @@ async fn add_and_remove_sessions() {
     assert_eq!(count(&listing, "rule"), 0);
     let listing = nft_json(&["list", "chain", "inet", TABLE, SESSION_FLOWS_CHAIN]).unwrap();
     assert_eq!(count(&listing, "rule"), 0);
-    // Only the client redirects stay.
-    let listing = nft_json(&["list", "chain", "inet", TABLE, PROXY_REDIRECT_CHAIN]).unwrap();
-    assert_eq!(count(&listing, "rule"), ruleset.redirects.len());
+    // Only the client TPROXY rules stay.
+    let listing = nft_json(&["list", "chain", "inet", TABLE, PROXY_TPROXY_CHAIN]).unwrap();
+    assert_eq!(count(&listing, "rule"), ruleset.tproxies.len());
     assert_eq!(
         count(
             &nft_json(&["list", "table", "inet", TABLE]).unwrap(),
@@ -257,10 +382,10 @@ async fn session_churn() {
     assert_eq!(count(&listing, "rule"), 200);
     let listing = nft_json(&["list", "chain", "inet", TABLE, SESSION_FLOWS_CHAIN]).unwrap();
     assert_eq!(count(&listing, "rule"), 200);
-    // Every session has a host rule, so a redirect, after the client redirects.
-    assert!(live.iter().all(|s| s.redirects.len() == 1));
-    let listing = nft_json(&["list", "chain", "inet", TABLE, PROXY_REDIRECT_CHAIN]).unwrap();
-    assert_eq!(count(&listing, "rule"), ruleset.redirects.len() + 200);
+    // Every session has a host rule, so a TPROXY rule, after the client ones.
+    assert!(live.iter().all(|s| s.tproxies.len() == 1));
+    let listing = nft_json(&["list", "chain", "inet", TABLE, PROXY_TPROXY_CHAIN]).unwrap();
+    assert_eq!(count(&listing, "rule"), ruleset.tproxies.len() + 200);
 
     while let Some(s) = live.pop() {
         if live.len() % 2 == 0 {

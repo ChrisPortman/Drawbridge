@@ -263,6 +263,22 @@ http_() {
     report "$1" "$got" "$2 -> $4 (Host: $3)"
 }
 
+# http_body <expected> <service> <Host header> <url>: the body of one HTTP request.
+http_body() {
+    local got
+    got=$(dc exec -T "$2" curl -s -m4 -H "Host: $3" "$4" 2>&1 | tr -d '\r') || true
+    report "$1" "$got" "$2 -> $4 body (Host: $3)"
+}
+
+# tls_body <expected> <service> <sni> <host> <port>: what a TLS server sends after the handshake.
+tls_body() {
+    local got addr=$4:$5
+    [[ $4 == *:* ]] && addr="[$4]:$5"
+    got=$(dc exec -T "$2" sh -c 'sleep 2 | timeout 6 openssl s_client -quiet -connect "$0" \
+        -servername "$1" 2>/dev/null' "$addr" "$3" | tr -d '\r') || true
+    report "$1" "$got" "$2 -> $4:$5 TLS body (SNI $3)"
+}
+
 # tls <open|reset|timeout> <service> <sni|-> <host> <port>: a TLS handshake with openssl s_client,
 # sending <sni> as the SNI, or none for "-".
 tls() {
@@ -320,7 +336,14 @@ echo "== transparent proxy"
 report yes "$(dc exec -T gateway ss -Hltn 'sport = :3128' | grep -q . && echo yes || echo no)" \
     "proxy listening on :3128"
 report yes "$(dc exec -T gateway nft list chain inet drawbridge prerouting >/dev/null 2>&1 \
-    && echo yes || echo no)" "nat prerouting chain installed"
+    && echo yes || echo no)" "prerouting chain installed"
+# TPROXY's policy routing, tagged with Drawbridge's owner protocol (219), in both families.
+report "1 1" "$(dc exec -T gateway ip -4 rule show | grep -c 'fwmark 0x2000/0x2000 lookup 3128 proto 219') \
+$(dc exec -T gateway ip -6 rule show | grep -c 'fwmark 0x2000/0x2000 lookup 3128 proto 219')" \
+    "policy routing rules installed (IPv4 IPv6)"
+report "1 1" "$(dc exec -T gateway ip -4 route show table 3128 | grep -c '^local default dev lo') \
+$(dc exec -T gateway ip -6 route show table 3128 | grep -c '^local default dev lo')" \
+    "local routes installed (IPv4 IPv6)"
 
 echo "== host rules"
 APP=http://$SERVER/
@@ -331,12 +354,24 @@ http_ 404   client-allowed app.example.com "${APP}private/"   # host allowed, pa
 http_ reset client-allowed evil.example.com "${APP}public/"
 http_ 200   client-allowed app.example.com "http://[$SERVER6]/public/"   # and over IPv6
 http_ 404   client-allowed app.example.com "http://[$SERVER6]/private/"
-http_ timeout client-denied app.example.com "${APP}public/"     # no host rule: not redirected
+http_ timeout client-denied app.example.com "${APP}public/"     # no host rule: not diverted
 # Client https: the SNI decides; the TLS session itself goes end to end.
 tls open    client-allowed secure.example.com $SERVER 443
 tls reset   client-allowed evil.example.com   $SERVER 443   # the tcp/443 IP rule doesn't bypass it
 tls reset   client-allowed -                  $SERVER 443
 tls timeout client-denied  secure.example.com $SERVER 443
+# TPROXY: the backend sees the client's own address, not the gateway's.
+http_body 172.30.0.10 client-allowed app.example.com "${APP}cgi-bin/ip"
+http_body fd00:30::10 client-allowed app.example.com "http://[$SERVER6]/cgi-bin/ip"
+tls_body  172.30.0.10 client-allowed secure.example.com $SERVER 8443
+# socat writes IPv6 peer addresses in full.
+tls_body  fd00:0030:0000:0000:0000:0000:0000:0010 client-allowed secure.example.com $SERVER6 8443
+got=no
+(($(nft_counter prerouting 'socket transparent') > 0)) && got=yes
+report yes "$got" "backend replies reach the proxy through the socket rule"
+# Connecting to the proxy port directly isn't a diverted connection: the default action drops it.
+tcp closed client-allowed $GATEWAY 3128
+tcp closed client-allowed fd00:30::2 3128
 sleep 1
 th1=$(now_ts)
 log_has present gateway "$th" "$th1" \
@@ -385,7 +420,7 @@ ping_ closed client-denied $SERVER
 tcp closed client-denied  $GATEWAY 2222
 tcp open   server         172.30.0.10 7000   # internally originated traffic is not filtered
 # Someone else's DNAT to the proxy port (a container's published port, say) is forwarded, not
-# redirected to the proxy, so the proxy's accept rule must not let it through.
+# diverted to the proxy, so it carries no mark and the proxy's accept rule must not let it in.
 dc exec -T gateway nft -f - <<'EOF'
 table ip foreign {
     chain pre {
@@ -620,8 +655,30 @@ echo "== second instance"
 refused "another drawbridge instance holds" "second instance refuses to start" \
     drawbridge server run
 
+echo "== policy routing missing"
+# Without the routing rules a diverted packet is forwarded rather than delivered to the proxy.
+# forward clears the mark, so it can't use the proxy accept: host-rule traffic is dropped, not
+# let past the proxy's checks. (Teardown removes the routes that are left.)
+http_ 200  client-allowed app.example.com "${APP}public/"
+dc exec -T gateway ip -4 rule del fwmark 0x2000/0x2000 lookup 3128
+dc exec -T gateway ip -6 rule del fwmark 0x2000/0x2000 lookup 3128
+http_ timeout client-allowed app.example.com "${APP}public/"
+http_ timeout client-allowed evil.example.com "${APP}private/"
+http_ timeout client-allowed app.example.com "http://[$SERVER6]/public/"
+tls timeout   client-allowed secure.example.com $SERVER 443
+
 echo "== gateway stopped"
 stop_gateway
+report "0 0" "$(dc exec -T gateway ip -4 rule show | grep -c 'proto 219') \
+$(dc exec -T gateway ip -6 rule show | grep -c 'proto 219')" "policy routing rules removed"
+report "0 0" "$(dc exec -T gateway ip -4 route show table all | grep -c 'proto 219') \
+$(dc exec -T gateway ip -6 route show table all | grep -c 'proto 219')" "local routes removed"
+# The proxy port, refused above, with a listener of its own now that the proxy has gone.
+dc exec -d gateway socat TCP6-LISTEN:3128,ipv6only=0,reuseaddr,fork SYSTEM:true
+sleep 0.5
+tcp open   client-allowed $GATEWAY 3128
+tcp open   client-allowed fd00:30::2 3128
+dc exec -T gateway pkill -f 'TCP6-LISTEN:3128' || true
 # Fail-open: everything denied above is now reachable, proving the denials came from the rules.
 tcp open   client-denied $SERVER 8081
 tcp open   client-denied $SERVER 8999

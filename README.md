@@ -165,8 +165,14 @@ This section covers deploying, configuring and operating a Drawbridge gateway. I
   `nf_log_syslog` (`nf_log_ipv4` and `nf_log_ipv6` before Linux 5.12) and `nft_limit`. Distribution
   kernels load them on demand. On hosts that disable module loading, load them at boot, or `run`
   fails with "the kernel rejected the drop log".
-- For [host rules](#host-rules) only: the nat modules `nft_nat`, `nft_redir` and `nf_conntrack`
-  (with `nf_nat`), and `nft_fib_inet`. Without them `run` fails, naming those modules.
+- For [host rules](#host-rules) only:
+  - Linux 4.19 or newer, with the TPROXY modules `nft_tproxy` (with `nf_tproxy_ipv4` and
+    `nf_tproxy_ipv6`) and `nft_socket`. Without them `run` fails, naming those modules.
+  - Policy routing (`CONFIG_IP_MULTIPLE_TABLES`, on in distribution kernels). Drawbridge adds one
+    routing rule and one local route per address family; see [Host rules](#host-rules).
+  - **Backends must route replies to clients back through the gateway.** The proxy connects to
+    backends from the client's own address, so a backend that reaches the client subnet some other
+    way sends its replies there, and the connection fails.
 
 **For user logins (the portal)**
 
@@ -300,11 +306,26 @@ users:
   request gets `404` even where the backend would resolve it inside the prefix (`/team/./x`).
   A rule's path may only use letters, digits and `-._~!$&'()*+,=:@`, with no empty, `.` or `..`
   segment.
-- Host rules need `--proxy-port`. nftables redirects connections from the client (or the logged-in
-  user's address) to each rule's `dest` and ports to Drawbridge's built-in transparent proxy. The
-  proxy reads the TLS SNI or each HTTP request's `Host` header and path, and connects to the
-  original destination only if a rule allows it. For a user, that lasts as long as the session:
-  ending it closes the connections it allowed.
+- Host rules need `--proxy-port`. nftables diverts connections from the client (or the logged-in
+  user's address) to each rule's `dest` and ports to Drawbridge's built-in transparent proxy,
+  with TPROXY. The proxy reads the TLS SNI or each HTTP request's `Host` header and path, and
+  connects to the original destination only if a rule allows it. For a user, that lasts as long
+  as the session: ending it closes the connections it allowed.
+- **Backends see the client's address.** The proxy connects upstream from the client's IP (on a
+  port of its own choosing), so firewalls and logs past the gateway see the real client. This
+  needs the return route described under [Deployment requirements](#deployment-requirements). A backend that is one of
+  the gateway's own addresses is the exception: it sees the gateway.
+- TPROXY needs policy routing. With `--proxy-port`, Drawbridge marks diverted packets with
+  `--tproxy-mark` (`0x2000`) and adds, for IPv4 and IPv6, `ip rule add fwmark 0x2000/0x2000 lookup
+  3128 priority 3128` and `ip route add local default dev lo table 3128`, tagged `protocol 219`.
+  The routing goes in before the nftables table and comes out after it; `server teardown` removes
+  it too, and a restart replaces what a previous run left. Change `--tproxy-mark`,
+  `--tproxy-table` or `--tproxy-rule-priority` if they clash with another tool's marks or tables
+  (WireGuard, kube-proxy and most CNI plugins use other bits). Drawbridge only ORs its bit into
+  the packet mark, so other bits survive, but it owns that bit on traffic from the client
+  interface: it clears it there before setting it.
+- Host-rule traffic goes through the gateway's `input` (client side) and `output` (backend side)
+  hooks, not `forward`.
 - **Host rules take precedence over address rules.** Once a host rule covers a source,
   destination and port, that traffic goes through the proxy, even if a `tcp` rule also allows it.
 - **Denials:** a host that isn't allowed, an unparseable or ambiguous request, a TLS ClientHello
@@ -331,7 +352,8 @@ Limitations:
   strict as the backend's own SNI and `Host` checks. Likewise only the first ClientHello is
   checked: after a HelloRetryRequest, the client's second ClientHello is spliced unread.
 - **ECH is denied,** because it hides the real SNI.
-- **Backends see the gateway as the source,** not the client.
+- **Addresses that are only `local` routes** (AnyIP), with no interface address, don't count as
+  the gateway's own: the proxy would connect to them from the client's address, and fail.
 - **No h2c.** HTTP/2 over TLS works (it's spliced); cleartext HTTP/2 is reset.
 - **HTTP isn't forwarded byte for byte.** The proxy parses and re-sends each request: header
   names are lowercased and framing is normalised. Some clients and servers depend on exact bytes.
@@ -359,21 +381,24 @@ table inet drawbridge {
 	}
 	chain forward {
 		type filter hook forward priority 0; policy accept;
+		iifname "wg0" meta mark set meta mark & 0xffffdfff
 		iifname "wg0" jump client_filter
 		iifname "wg0" jump drop_log
 		iifname "wg0" counter drop
 	}
 	chain prerouting {
-		type nat hook prerouting priority dstnat; policy accept;
-		iifname "wg0" jump proxy_redirect
+		type filter hook prerouting priority mangle; policy accept;
+		iifname "wg0" meta mark set meta mark & 0xffffdfff
+		tcp flags & (syn | ack) != syn socket transparent 1 meta mark set meta mark | 0x00002000 counter accept
+		iifname "wg0" jump proxy_tproxy
 	}
-	chain proxy_redirect {
-		ip saddr 192.168.50.0/24 ip daddr 10.0.2.0/24 tcp dport 443 counter redirect to :3128
+	chain proxy_tproxy {
+		ip saddr 192.168.50.0/24 ip daddr 10.0.2.0/24 tcp dport 443 tproxy ip to :3128 meta mark set meta mark | 0x00002000 counter accept
 	}
 	chain client_filter {
 		ct mark != 0x00000000 goto session_flows
 		ct state established,related accept
-		meta l4proto tcp th dport 3128 ct status dnat fib daddr type local counter accept
+		meta mark & 0x00002000 == 0x00002000 counter accept
 		ip daddr 192.168.50.1 tcp dport 8443 counter accept
 		ip saddr 192.168.50.0/24 ip daddr 10.0.1.0/24 tcp dport 443 counter accept
 		ip saddr 192.168.50.0/24 ip daddr 10.0.1.0/24 tcp dport 8000-8100 counter accept
@@ -400,13 +425,18 @@ table inet drawbridge {
 		ip6 saddr . ip6 daddr . meta l4proto . th dport != @drop_seen6 counter
 	}
 }
+# policy routing, installed before the table
+# ip rule add fwmark 0x2000/0x2000 lookup 3128 priority 3128 protocol 219
+# ip route add local default dev lo table 3128 protocol 219
+# ip -6 rule add fwmark 0x2000/0x2000 lookup 3128 priority 3128 protocol 219
+# ip -6 route add local default dev lo table 3128 protocol 219
 ```
 
 User rules don't appear here. They're added per session, at login (see
 [Inspecting the rules](#inspecting-the-rules)). The `set` definitions and the `drop_log` chains
-implement the [dropped-traffic log](#dropped-traffic-log). The `prerouting` and `proxy_redirect`
-chains and the `ct status dnat` accept send [host rules](#host-rules) to the proxy; without
-`--proxy-port` they aren't there. With `--permissive`, the base chains end
+implement the [dropped-traffic log](#dropped-traffic-log). The `prerouting` and `proxy_tproxy`
+chains, the `meta mark` accept and the policy routing send [host rules](#host-rules) to the proxy;
+without `--proxy-port` none of them is there. With `--permissive`, the base chains end
 in `counter accept` and the log prefix is `drawbridge would-drop: `.
 
 ### Setting up the OIDC provider and TLS
@@ -597,7 +627,10 @@ recommended form for a service. Run `drawbridge server run --help` for the autho
 | `--policy` | `DRAWBRIDGE_POLICY` | (required) | Path to the YAML policy. |
 | `--external-iface` | `DRAWBRIDGE_EXTERNAL_IFACE` | (required) | Client interface, e.g. `wg0`: 1–15 characters from `A-Za-z0-9_.-`. It must exist when `run` starts. |
 | `--lock-file` | `DRAWBRIDGE_LOCK_FILE` | `/run/drawbridge.lock` | Instance lock used by `run` and `teardown`. |
-| `--proxy-port` | `DRAWBRIDGE_PROXY_PORT` | (off) | TCP port of the transparent proxy for [host rules](#host-rules), e.g. `3128`; required when the policy has any. The proxy listens on every address (`[::]`), but nftables only lets redirected connections reach it, and it resets any connection that wasn't redirected. Pick a port nothing else on the gateway uses. |
+| `--proxy-port` | `DRAWBRIDGE_PROXY_PORT` | (off) | TCP port of the transparent proxy for [host rules](#host-rules), e.g. `3128`; required when the policy has any. The proxy listens on every address (`[::]`), but nftables only lets diverted connections reach it, and it resets any connection made to the gateway's own addresses. Pick a port nothing else on the gateway uses. |
+| `--tproxy-mark` | `DRAWBRIDGE_TPROXY_MARK` | `0x2000` | The single packet-mark bit that routes host-rule traffic to the proxy, as `0x…` or decimal. Exactly one bit. |
+| `--tproxy-table` | `DRAWBRIDGE_TPROXY_TABLE` | `3128` | Routing table for the proxy's local route. Not 0 or 253–255. |
+| `--tproxy-rule-priority` | `DRAWBRIDGE_TPROXY_RULE_PRIORITY` | `3128` | Priority of the routing rule for marked packets, 1–32765 (before the `main` table). |
 | `--permissive` | `DRAWBRIDGE_PERMISSIVE` | off | Accept traffic the policy doesn't allow, logging it as `drawbridge would-drop: ` instead of dropping it. For rollout; see [Rolling out with permissive mode](#rolling-out-with-permissive-mode). The variable takes `true` or `false`; anything else is a startup error. |
 | | `RUST_LOG` | `info` | Log level/filter, e.g. `debug` or `drawbridge=debug`. |
 
@@ -901,14 +934,20 @@ flowchart TD
   along the way returns to it, after `drop_log`.
 - **Drawbridge owns the conntrack mark** on connections arriving on the external interface. Don't
   run other tools that set conntrack marks on that traffic.
-- With host rules, a nat `prerouting` chain (`iifname wg0 jump proxy_redirect`) runs first and
-  redirects each host rule's source, `dest` and ports to `--proxy-port`; a session's redirects
-  also set its conntrack mark. The redirected packet's destination is then the gateway, so no
+- With host rules, a filter `prerouting` chain (priority mangle) runs first. It clears the mark bit
+  on traffic from `wg0`, so only Drawbridge sets it there; `forward` clears it too, so if the
+  policy routing goes missing, diverted traffic is dropped rather than forwarded past the proxy.
+  Its next rule marks
+  every packet of the proxy's own sockets except a bare SYN (`socket transparent 1`), which brings
+  backend replies and the rest of each client connection to the proxy. Then
+  `iifname wg0 jump proxy_tproxy` diverts each host rule's source, `dest` and ports to
+  `--proxy-port` with TPROXY and the mark; a session's rules also set its conntrack mark. The
+  mark's routing rule delivers the packet locally, so it reaches `input`, never `forward`, and no
   address rule can accept it for the backend. `client_filter` accepts it right after
-  `established,related` with `tcp dport <proxy port> ct status dnat fib daddr type local`, so
-  only connections redirected to the gateway itself reach the proxy (not another tool's DNAT to
-  the same port, which is forwarded). `proxy_redirect` is rebuilt with every session change, in the same
-  transaction.
+  `established,related` by the mark (`meta mark & 0x00002000 == 0x00002000`). Only those two
+  `prerouting` rules set the mark, so a direct connection to the proxy port, or another tool's
+  DNAT to it, meets the default action. `proxy_tproxy` is rebuilt with every session change, in
+  the same transaction.
 - Session ids start at a random value on each run, so connections marked before a restart can't
   pass as a new session's.
 

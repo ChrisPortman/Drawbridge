@@ -30,7 +30,7 @@ table inet drawbridge {
 	chain client_filter {
 		ct mark != 0x00000000 goto session_flows
 		ct state established,related accept
-		tcp dport 3128 ct status dnat fib daddr type local counter accept
+		meta mark & 0x00002000 == 0x00002000 counter accept
 		ip daddr 192.168.50.1 tcp dport 8443 counter accept
 		ip saddr 192.168.50.0/24 ip daddr 10.0.1.0/24 tcp dport 443 counter accept
 		ip saddr 192.168.50.0/24 ip daddr 10.0.1.0/24 tcp dport 8000-8100 counter accept
@@ -70,17 +70,20 @@ table inet drawbridge {
 
 	chain forward {
 		type filter hook forward priority filter; policy accept;
+		iifname "wg0" meta mark set meta mark & 0xffffdfff
 		iifname "wg0" jump client_filter
 		iifname "wg0" jump drop_log
 		iifname "wg0" counter drop
 	}
 
-	chain proxy_redirect {
-		ip saddr 192.168.50.0/24 ip daddr 10.0.2.0/24 tcp dport 443 counter redirect to :3128
+	chain proxy_tproxy {
+		ip saddr 192.168.50.0/24 ip daddr 10.0.2.0/24 tcp dport 443 tproxy ip to :3128 meta mark set meta mark | 0x00002000 counter accept
 	}
 
 	chain prerouting {
-		type nat hook prerouting priority dstnat; policy accept;
-		iifname "wg0" jump proxy_redirect
+		type filter hook prerouting priority mangle; policy accept;
+		iifname "wg0" meta mark set meta mark & 0xffffdfff
+		tcp flags & (syn | ack) != syn socket transparent 1 meta mark set meta mark | 0x00002000 counter accept
+		iifname "wg0" jump proxy_tproxy
 	}
 }
